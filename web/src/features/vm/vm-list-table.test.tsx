@@ -9,12 +9,16 @@ import { restrictionTitle } from './clear-restriction'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import {
-  buildVmTableGridTemplate,
-  buildVmTableMinWidth,
-  clampDataColWidth,
-  clampFirstColWidth,
   DATA_COL_DEFAULTS,
   DATA_COL_KEYS,
+  HIDDEN_COLUMNS_KEY,
+  listColumns,
+  writeHiddenColumns,
+} from './vm-list-columns'
+import {
+  buildVmTableLayout,
+  clampDataColWidth,
+  clampFirstColWidth,
   DATA_COL_MAX_WIDTH,
   DATA_COL_MIN_WIDTH,
   DATA_COL_WIDTHS_STORAGE_KEY,
@@ -625,6 +629,48 @@ describe('VM list summary and toggles', () => {
   })
 })
 
+describe('VM list column settings', () => {
+  it('removes saved hidden headers, cells and their widths together', () => {
+    withStorage(
+      { ...PINNED, [DATA_COL_WIDTHS_STORAGE_KEY]: '{"today":160}' },
+      () => {
+        const all = render()
+        const dimensions = (html: string) => ({
+          headers: (html.match(/role="columnheader"/g) ?? []).length,
+          cells: (html.match(/role="cell"/g) ?? []).length,
+          min: Number(/min-width:max\(100%, (\d+)px\)/.exec(html)?.[1]),
+        })
+        writeHiddenColumns(['fable', 'today', 'exit'])
+        const filtered = render()
+        expect(filtered).toContain('aria-label="列设置"')
+        expect(filtered).not.toContain('>Fable</button>')
+        expect(filtered).not.toContain('data-col-resizer="today"')
+        expect(filtered).not.toContain('data-exit-cell')
+        expect(filtered).toContain('data-account-cell')
+        expect(filtered).toContain('>7D</button>')
+        expect(dimensions(filtered)).toEqual({
+          headers: dimensions(all).headers - 3,
+          cells: dimensions(all).cells - 3,
+          min: dimensions(all).min - 104 - 160 - 96,
+        })
+        writeHiddenColumns([])
+        expect(render()).toContain('>Fable</button>')
+        expect(dimensions(render())).toEqual(dimensions(all))
+      }
+    )
+  })
+
+  it('keeps settings accessible when every column has been hidden', () => {
+    const html = withStorage(
+      { [HIDDEN_COLUMNS_KEY]: JSON.stringify(listColumns(true)) },
+      render
+    )
+    expect(html).not.toContain('role="table"')
+    expect(html).toContain('所有列均已隐藏')
+    expect(html).toContain('aria-label="列设置"')
+  })
+})
+
 describe('Gemini VM page full UI alignment', () => {
   it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', () => {
     const buckets = Array.from({ length: 60 }, (_, i): [number, number] =>
@@ -1059,15 +1105,25 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(store.has(FIRST_COL_STORAGE_KEY)).toBe(false)
     expect(readFirstColWidth(fakeStorage)).toBeNull()
 
-    expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
-    expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
-    expect(buildVmTableMinWidth(false, 360)).toBe(1624)
-    expect(buildVmTableMinWidth(true, 360)).toBe(1658)
-    // 常显时多出「账号」「出口」两列，第 3 参 colWidths 与第 4 参 accountCol 互不冲突。
-    expect(buildVmTableGridTemplate(false, 360, {}, true)).toMatch(
-      /^34px 360px minmax\(96px,auto\) minmax\(96px,auto\) /
+    expect(
+      buildVmTableLayout(false, 360, {}, listColumns(false)).template
+    ).toMatch(/^34px 360px /)
+    expect(
+      buildVmTableLayout(true, 360, {}, listColumns(false)).template
+    ).toMatch(/^34px 34px 360px /)
+    expect(
+      buildVmTableLayout(false, 360, {}, listColumns(false)).minWidth
+    ).toBe(1624)
+    expect(buildVmTableLayout(true, 360, {}, listColumns(false)).minWidth).toBe(
+      1658
     )
-    expect(buildVmTableMinWidth(false, 360, {}, true)).toBe(1816)
+    // 常显时多出「账号」「出口」两列，第 3 参 colWidths 与第 4 参 accountCol 互不冲突。
+    expect(
+      buildVmTableLayout(false, 360, {}, listColumns(true)).template
+    ).toMatch(/^34px 360px minmax\(96px,auto\) minmax\(96px,auto\) /)
+    expect(buildVmTableLayout(false, 360, {}, listColumns(true)).minWidth).toBe(
+      1816
+    )
 
     // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
     const prevStorage = globalThis.localStorage
@@ -1631,30 +1687,59 @@ describe('VM table tail data-column resize', () => {
       'minmax(170px,auto) minmax(190px,auto) minmax(104px,auto) minmax(104px,auto) minmax(104px,auto)'
     // 默认模板：尾部按 DATA_COL_DEFAULTS 展开；中段三根配额列（5H/7D/Fable）
     // 轨道必须保留，否则 16 个表头单元格会溢出到隐式轨道错位。
-    expect(buildVmTableGridTemplate(false, null)).toBe(
+    expect(
+      buildVmTableLayout(false, null, {}, listColumns(false)).template
+    ).toBe(
       `34px minmax(240px,max-content) ${mid} ${DATA_COL_DEFAULTS.join(' ')}`
     )
     // 覆盖 today/seats 两列，其余保持默认按内容定宽。
     expect(
-      buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
+      buildVmTableLayout(
+        false,
+        null,
+        { today: 96, seats: 120 },
+        listColumns(false)
+      ).template
     ).toBe(
       `34px minmax(240px,max-content) ${mid} 96px 120px minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
     )
     // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
-    expect(buildVmTableGridTemplate(true, 360, { today: 96 })).toBe(
+    expect(
+      buildVmTableLayout(true, 360, { today: 96 }, listColumns(false)).template
+    ).toBe(
       `34px 34px 360px ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
     )
     // 常显账号/出口列与尾部自定义列宽同时启用时，轨道与最小宽度均准确对齐。
-    expect(buildVmTableGridTemplate(true, 360, { today: 96 }, true)).toBe(
+    expect(
+      buildVmTableLayout(true, 360, { today: 96 }, listColumns(true)).template
+    ).toBe(
       `34px 34px 360px minmax(96px,auto) minmax(96px,auto) ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
     )
     // 最小宽度随覆盖同步增长。
-    expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(
-      buildVmTableMinWidth(false, null) + (96 - 76) + (120 - 80)
+    expect(
+      buildVmTableLayout(
+        false,
+        null,
+        { today: 96, seats: 120 },
+        listColumns(false)
+      ).minWidth
+    ).toBe(
+      buildVmTableLayout(false, null, {}, listColumns(false)).minWidth +
+        (96 - 76) +
+        (120 - 80)
     )
     expect(
-      buildVmTableMinWidth(false, null, { today: 96, seats: 120 }, true)
-    ).toBe(buildVmTableMinWidth(false, null, {}, true) + (96 - 76) + (120 - 80))
+      buildVmTableLayout(
+        false,
+        null,
+        { today: 96, seats: 120 },
+        listColumns(true)
+      ).minWidth
+    ).toBe(
+      buildVmTableLayout(false, null, {}, listColumns(true)).minWidth +
+        (96 - 76) +
+        (120 - 80)
+    )
     // 键序与默认轨道一一对应（位置唯一映射表的契约）。
     expect(DATA_COL_KEYS).toHaveLength(DATA_COL_DEFAULTS.length)
   })
