@@ -2,15 +2,19 @@
  * Redis Live Request & Active Session Bridge (`LiveLogCache`).
  *
  * Bridges real-time in-flight request visibility with zero hot-path PostgreSQL INSERTs
- * (inspired by claude-code-hub's live-chain observability + short post-completion bridge):
+ * and micro-batched Redis Pipelining (50ms window or 64-op immediate flush):
  *
  * Key layout (under cacheClient keyPrefix, default `vm2api:`):
  * - `live:req:{id}`             String JSON (TTL 300s) — in-flight request snapshot + `_live`
  * - `live:inflight`             ZSET (score = started_at ms, member = requestId)
  * - `live:sess:conc:{session}`  String counter (INCR / atomic DECR->DEL when <=0, TTL 600s)
- * - `live:sess:active`          ZSET (score = last_seen ms, member = sessionKey, TTL 3600s)
- * - `live:recent`               ZSET (score = completed_at ms, member = requestId, capped at 500)
+ * - `live:recent`               ZSET (score = completed_at ms, member = requestId, periodically trimmed to 2000)
  * - `live:recent:req:{id}`      String JSON (TTL 15s) — bridges 200ms async write-behind flush window
+ *
+ * High-concurrency protection (`highConcurrencyMode`):
+ * - Enabled via `VM2API_HIGH_CONCURRENCY=1` or automatically when local in-flight requests >= 1000.
+ * - Skips per-phase `updatePhase()` `live:req:*` Redis writes and samples homepage live/recent payloads
+ *   while preserving exact session concurrency counters (`live:sess:conc:*`).
  *
  * Degrades cleanly to bounded in-process Maps when Redis is unconfigured or unavailable (Fail-Open).
  */
@@ -18,20 +22,117 @@
 const REQ_PREFIX = 'live:req:'
 const INFLIGHT_ZSET = 'live:inflight'
 const SESS_CONC_PREFIX = 'live:sess:conc:'
-const SESS_ACTIVE_ZSET = 'live:sess:active'
 const RECENT_ZSET = 'live:recent'
 const RECENT_REQ_PREFIX = 'live:recent:req:'
 
 const DEFAULT_REQ_TTL_MS = 300_000
 const DEFAULT_RECENT_TTL_MS = 15_000
-const DEFAULT_RECENT_MAX_ENTRIES = 500
-const DEFAULT_MAX_LOCAL_INFLIGHT = 2_000
+const DEFAULT_RECENT_MAX_ENTRIES = 2_000
+const DEFAULT_MAX_LOCAL_INFLIGHT = 15_000
 const DEFAULT_SESS_CONC_TTL_SEC = 600
-const DEFAULT_SESS_ACTIVE_TTL_SEC = 3_600
-const MAX_FINISHED_GUARD = 4_096
+const DEFAULT_FLUSH_INTERVAL_MS = 50
+const DEFAULT_BATCH_SIZE = 64
+const DEFAULT_RECENT_TRIM_INTERVAL_MS = 5_000
+const DEFAULT_LIST_CACHE_TTL_MS = 1_000
+const DEFAULT_HIGH_CONCURRENCY_THRESHOLD = 1_000
+const DEFAULT_HIGH_CONCURRENCY_SAMPLE_RATE = 10
+const MAX_FINISHED_GUARD = 32_768
+const MAX_LIST_CACHE_ENTRIES = 32
+const MAX_RECENT_JEV_STATE_CHARS = 4_096
+
+// List-view column whitelist for recent bridge payloads (omits non-view blobs
+// such as `advisor_usage` and `image_usage`; `jev_state` is kept bounded below
+// so recent detail views never lose JEV context before PG flush completes).
+const RECENT_ENTRY_WHITELIST = [
+  'id',
+  'created_at',
+  'ts',
+  'started_at',
+  'completed_at',
+  'log_mode',
+  'user_id',
+  'owner_user_id',
+  'vm_owner_user_id',
+  'api_key_id',
+  'api_key_kind',
+  'api_key_presented',
+  'group_id',
+  'session_id',
+  'outbound_session_id',
+  'session_key',
+  'inbound_device_id',
+  'vm_id',
+  'account_id',
+  'final_account_id',
+  'usage_account_id',
+  'workspace',
+  'via',
+  'final_state',
+  'attempt_count',
+  'method',
+  'path',
+  'endpoint',
+  'protocol',
+  'model',
+  'requested_model',
+  'upstream_model',
+  'model_mismatch',
+  'stream',
+  'has_tools',
+  'service_tier',
+  'upstream_service_tier',
+  'speed',
+  'long_context',
+  'reasoning_effort',
+  'status',
+  'upstream_status',
+  'upstream_400_message',
+  'duration_ms',
+  'first_token_ms',
+  'ttft_ms',
+  'first_byte_ms',
+  'generation_ms',
+  'stop_reason',
+  'input_tokens',
+  'output_tokens',
+  'cache_read_tokens',
+  'cache_creation_tokens',
+  'cache_creation_5m_tokens',
+  'cache_creation_1h_tokens',
+  'web_search_requests',
+  'input_cost',
+  'output_cost',
+  'cache_read_cost',
+  'cache_creation_cost',
+  'web_search_cost',
+  'total_cost',
+  'actual_cost',
+  'rate_multiplier',
+  'pricing_model',
+  'price_source',
+  'price_version',
+  'image_model',
+  'image_input_tokens',
+  'image_output_tokens',
+  'image_cost',
+  'advisor_cost',
+  'error_code',
+  'error_message',
+  'error_class',
+  'error_label',
+  'error_owner',
+  'upstream_type',
+  'error_details',
+  'intercept',
+  'user_agent',
+  'ip_address',
+  'ip',
+  'client_ip',
+]
 
 // Atomically remove request from inflight, decrement session concurrency (DEL if <=0, idempotent via ZREM),
-// and record completed summary in bounded recent ZSET (TTL 15s, max 500 entries).
+// and record completed summary in `live:recent`. Periodic rank/score trimming runs outside this hot script
+// (every 5s / batch threshold) instead of executing ZREMRANGEBYRANK on every single request finish.
 const FINISH_REQUEST_LUA = `
 local inflightKey = KEYS[1]
 local reqKey = KEYS[2]
@@ -43,8 +144,7 @@ local reqId = ARGV[1]
 local completedAt = tonumber(ARGV[2]) or 0
 local recentJson = ARGV[3] or ''
 local recentTtlMs = tonumber(ARGV[4]) or 15000
-local recentMax = tonumber(ARGV[5]) or 500
-local hasSess = ARGV[6] == '1'
+local hasSess = ARGV[5] == '1'
 
 local removed = redis.call('ZREM', inflightKey, reqId)
 redis.call('DEL', reqKey)
@@ -59,16 +159,29 @@ end
 if recentJson ~= '' then
   redis.call('SET', recentReqKey, recentJson, 'PX', recentTtlMs)
   redis.call('ZADD', recentZsetKey, completedAt, reqId)
-  redis.call('ZREMRANGEBYSCORE', recentZsetKey, '-inf', completedAt - recentTtlMs)
-  local card = redis.call('ZCARD', recentZsetKey)
-  if card > recentMax then
-    redis.call('ZREMRANGEBYRANK', recentZsetKey, 0, card - recentMax - 1)
-  end
-  redis.call('PEXPIRE', recentZsetKey, recentTtlMs * 2)
 end
 
 return removed
 `
+
+// Lightweight session concurrency decrement for unsampled requests in highConcurrencyMode
+// (which were never inserted into live:inflight / live:req:*).
+const DECR_SESSION_CONC_LUA = `
+local sessConcKey = KEYS[1]
+local next = redis.call('DECR', sessConcKey)
+if next <= 0 then
+  redis.call('DEL', sessConcKey)
+  return 0
+end
+return next
+`
+
+function envFlagTruthy(val) {
+  const s = String(val ?? '')
+    .trim()
+    .toLowerCase()
+  return s === '1' || s === 'true' || s === 'on' || s === 'yes'
+}
 
 function resolveSessionKey(entry) {
   if (!entry || typeof entry !== 'object') return null
@@ -118,18 +231,25 @@ function formatInflightEntry(raw, now) {
     _live: live,
   }
   delete out._sessionKey
+  delete out._redisSampled
   return out
 }
 
 function formatRecentEntry(raw) {
   if (!raw || typeof raw !== 'object') return null
   const out = {
-    ...raw,
     request_id: String(raw.request_id),
     in_flight: false,
   }
-  delete out._live
-  delete out._sessionKey
+  for (const key of RECENT_ENTRY_WHITELIST) {
+    if (raw[key] !== undefined) out[key] = raw[key]
+  }
+  if (typeof raw.jev_state === 'string' && raw.jev_state.length > 0) {
+    out.jev_state =
+      raw.jev_state.length > MAX_RECENT_JEV_STATE_CHARS
+        ? `${raw.jev_state.slice(0, MAX_RECENT_JEV_STATE_CHARS)}…[truncated]`
+        : raw.jev_state
+  }
   return out
 }
 
@@ -142,7 +262,14 @@ export class LiveLogCache {
       recentMaxEntries = DEFAULT_RECENT_MAX_ENTRIES,
       maxLocalInflight = DEFAULT_MAX_LOCAL_INFLIGHT,
       sessionConcTtlSec = DEFAULT_SESS_CONC_TTL_SEC,
-      sessionActiveTtlSec = DEFAULT_SESS_ACTIVE_TTL_SEC,
+      flushIntervalMs = DEFAULT_FLUSH_INTERVAL_MS,
+      batchSize = DEFAULT_BATCH_SIZE,
+      recentTrimIntervalMs = DEFAULT_RECENT_TRIM_INTERVAL_MS,
+      listCacheTtlMs = DEFAULT_LIST_CACHE_TTL_MS,
+      readPruneIntervalMs = DEFAULT_RECENT_TRIM_INTERVAL_MS,
+      highConcurrencyMode = null,
+      highConcurrencyThreshold = DEFAULT_HIGH_CONCURRENCY_THRESHOLD,
+      highConcurrencySampleRate = DEFAULT_HIGH_CONCURRENCY_SAMPLE_RATE,
     } = {},
   ) {
     this.cache = cacheClient
@@ -151,20 +278,87 @@ export class LiveLogCache {
     this.recentMaxEntries = Math.max(10, Number(recentMaxEntries) || DEFAULT_RECENT_MAX_ENTRIES)
     this.maxLocalInflight = Math.max(64, Number(maxLocalInflight) || DEFAULT_MAX_LOCAL_INFLIGHT)
     this.sessionConcTtlSec = Math.max(30, Number(sessionConcTtlSec) || DEFAULT_SESS_CONC_TTL_SEC)
-    this.sessionActiveTtlSec = Math.max(60, Number(sessionActiveTtlSec) || DEFAULT_SESS_ACTIVE_TTL_SEC)
+    this.flushIntervalMs = Math.max(5, Math.min(5_000, Number(flushIntervalMs) || DEFAULT_FLUSH_INTERVAL_MS))
+    this.batchSize = Math.max(1, Math.min(4_096, Math.trunc(Number(batchSize) || DEFAULT_BATCH_SIZE)))
+    this.recentTrimIntervalMs = Math.max(100, Number(recentTrimIntervalMs) || DEFAULT_RECENT_TRIM_INTERVAL_MS)
+    this.listCacheTtlMs = Math.max(
+      0,
+      Number.isFinite(Number(listCacheTtlMs)) ? Number(listCacheTtlMs) : DEFAULT_LIST_CACHE_TTL_MS,
+    )
+    this.readPruneIntervalMs = Math.max(
+      100,
+      Number.isFinite(Number(readPruneIntervalMs)) ? Number(readPruneIntervalMs) : DEFAULT_RECENT_TRIM_INTERVAL_MS,
+    )
+    this._forcedHighConcurrency = typeof highConcurrencyMode === 'boolean' ? highConcurrencyMode : null
+    this.highConcurrencyThreshold = Math.max(
+      1,
+      Math.trunc(Number(highConcurrencyThreshold) || DEFAULT_HIGH_CONCURRENCY_THRESHOLD),
+    )
+    this.highConcurrencySampleRate = Math.max(
+      1,
+      Math.trunc(Number(highConcurrencySampleRate) || DEFAULT_HIGH_CONCURRENCY_SAMPLE_RATE),
+    )
 
     /** In-flight requests started by this process (also serves as bounded local fallback). */
     this._localInflight = new Map() // requestId -> normalized entry
+    this._lastInflightStartedAt = -Infinity
+    this._inflightOrderDirty = false
     /** Completed recent requests for fallback when Redis is unavailable. */
     this._localRecent = new Map() // requestId -> { entry, completedAt }
-    /** Local session concurrency counts & active timestamps for fallback. */
+    /** Local session concurrency counts for fallback. */
     this._localSessionConc = new Map() // sessionKey -> count
-    this._localActiveSessions = new Map() // sessionKey -> lastSeenMs
 
-    /** Microtask coalescing state for updatePhase(). */
-    this._scheduledFlushes = new Set() // requestIds with pending microtask
-    this._activeFlushPromises = new Set() // in-flight Redis SET promises from microtasks
-    this._finishedGuard = new Set() // recently finished requestIds to block stale microtask writes
+    /** Micro-batch Redis pipeline state (coalesced per requestId within 50ms / 64-op window). */
+    this._pendingOps = new Map() // requestId -> op descriptor
+    this._flushTimer = null
+    this._activeFlushPromises = new Set()
+    this._finishedGuard = new Set() // recently finished requestIds to block stale writes
+
+    /** Short single-flight + ~1s result reuse cache for `listLiveAndRecent` Redis reads. */
+    this._listCache = new Map() // cacheKey -> { at, inflightItems, recentItems }
+    this._listInflight = new Map() // cacheKey -> Promise<{ inflightItems, recentItems }>
+    this._lastReadPruneAt = 0
+
+    /** Periodic `live:recent` trimming state (avoids ZREMRANGEBYRANK on every finishRequest). */
+    this._lastRecentTrimAt = 0
+    this._recentWritesSinceTrim = 0
+    this._sampleCounter = 0
+
+    this._stats = {
+      batchesFlushed: 0,
+      pipelinedOps: 0,
+      skippedPhaseWrites: 0,
+      sampledOutStarts: 0,
+      periodicTrims: 0,
+    }
+  }
+
+  /**
+   * True when `VM2API_HIGH_CONCURRENCY=1` is set, explicitly enabled in options,
+   * or in-flight local requests exceed `highConcurrencyThreshold` (default 1000).
+   */
+  get highConcurrencyMode() {
+    return this.isHighConcurrencyMode()
+  }
+
+  isHighConcurrencyMode() {
+    if (this._forcedHighConcurrency !== null) return this._forcedHighConcurrency
+    if (envFlagTruthy(process.env.VM2API_HIGH_CONCURRENCY)) return true
+    return this._localInflight.size >= this.highConcurrencyThreshold
+  }
+
+  stats() {
+    return {
+      pendingOps: this._pendingOps.size,
+      localInflight: this._localInflight.size,
+      localRecent: this._localRecent.size,
+      highConcurrencyMode: this.isHighConcurrencyMode(),
+      batchesFlushed: this._stats.batchesFlushed,
+      pipelinedOps: this._stats.pipelinedOps,
+      skippedPhaseWrites: this._stats.skippedPhaseWrites,
+      sampledOutStarts: this._stats.sampledOutStarts,
+      periodicTrims: this._stats.periodicTrims,
+    }
   }
 
   _rememberFinished(requestId) {
@@ -177,12 +371,33 @@ export class LiveLogCache {
 
   _pruneLocalInflight(maxAgeMs = this.reqTtlMs, now = Date.now()) {
     const cutoff = now - maxAgeMs
-    for (const [id, entry] of this._localInflight) {
-      const started = Number(entry.started_at) || 0
-      if (started < cutoff) {
+    if (!this._inflightOrderDirty) {
+      // Map insertion order follows monotonic `started_at`, so break on the first
+      // non-expired entry: O(expired).
+      for (const [id, entry] of this._localInflight) {
+        const started = Number(entry.started_at) || 0
+        if (started >= cutoff) break
         this._localInflight.delete(id)
         if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
       }
+    } else {
+      // Out-of-order `started_at` or wall-clock step-back detected: scan full Map
+      // so expired entries behind fresher ones are never stranded, and reset the
+      // dirty flag once remaining entries are monotonic again.
+      let prevStarted = -Infinity
+      let stillDirty = false
+      for (const [id, entry] of this._localInflight) {
+        const started = Number(entry.started_at) || 0
+        if (started < cutoff) {
+          this._localInflight.delete(id)
+          if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
+          continue
+        }
+        if (started < prevStarted) stillDirty = true
+        else prevStarted = started
+      }
+      this._inflightOrderDirty = stillDirty
+      this._lastInflightStartedAt = prevStarted
     }
     while (this._localInflight.size > this.maxLocalInflight) {
       const oldest = this._localInflight.keys().next().value
@@ -190,6 +405,10 @@ export class LiveLogCache {
       const evicted = this._localInflight.get(oldest)
       this._localInflight.delete(oldest)
       if (evicted?._sessionKey) this._decrLocalSessionConc(evicted._sessionKey)
+    }
+    if (this._localInflight.size === 0) {
+      this._inflightOrderDirty = false
+      this._lastInflightStartedAt = -Infinity
     }
   }
 
@@ -218,9 +437,194 @@ export class LiveLogCache {
     this._pruneLocalRecent(completedAt)
   }
 
+  _clearFlushTimer() {
+    if (this._flushTimer) {
+      clearTimeout(this._flushTimer)
+      this._flushTimer = null
+    }
+  }
+
+  _scheduleMicroBatchFlush() {
+    if (!this.cache?.hasRedis || this._pendingOps.size === 0) return
+    if (this._pendingOps.size >= this.batchSize) {
+      this._clearFlushTimer()
+      this._dispatchPendingBatch()
+      return
+    }
+    if (!this._flushTimer) {
+      this._flushTimer = setTimeout(() => {
+        this._flushTimer = null
+        this._dispatchPendingBatch()
+      }, this.flushIntervalMs)
+      this._flushTimer.unref?.()
+    }
+  }
+
+  _dispatchPendingBatch() {
+    if (this._pendingOps.size === 0) return null
+    const ops = [...this._pendingOps.values()]
+    this._pendingOps.clear()
+    this._clearFlushTimer()
+
+    if (!this.cache?.hasRedis) return null
+
+    const flushPromise = this._executePipelineBatch(ops).finally(() => {
+      this._activeFlushPromises.delete(flushPromise)
+    })
+    this._activeFlushPromises.add(flushPromise)
+    return flushPromise
+  }
+
+  async _executePipelineBatch(ops) {
+    if (!ops.length || !this.cache?.hasRedis) return
+    const now = Date.now()
+    const redis = this.cache.redis
+    const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
+    const recentZsetKey = this.cache.redisKey(RECENT_ZSET)
+
+    let hasInflightWrite = false
+    let recentWritesInBatch = 0
+    const deferredLuaFinishes = []
+    const deferredSessDecrs = []
+
+    try {
+      const pipe = redis.pipeline()
+      const pipeSupportsEval = typeof pipe.eval === 'function'
+      let queuedCommands = 0
+
+      for (const op of ops) {
+        if (op.kind === 'start') {
+          const current = this._localInflight.get(op.id)
+          if (!current || this._finishedGuard.has(op.id)) continue
+
+          if (op.sampled) {
+            const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
+            const serialized = JSON.stringify(formatInflightEntry(current, op.startedAt))
+            pipe.set(reqKey, serialized, 'PX', this.reqTtlMs)
+            pipe.zadd(inflightKey, op.startedAt, op.id)
+            hasInflightWrite = true
+            queuedCommands += 2
+          }
+
+          if (op.sessionKey) {
+            const concKey = this.cache.redisKey(`${SESS_CONC_PREFIX}${op.sessionKey}`)
+            pipe.incr(concKey)
+            pipe.expire(concKey, this.sessionConcTtlSec)
+            queuedCommands += 2
+          }
+        } else if (op.kind === 'phase') {
+          if (this._finishedGuard.has(op.id)) continue
+          const current = this._localInflight.get(op.id)
+          if (!current || current._redisSampled === false) continue
+
+          const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
+          const payload = JSON.stringify(formatInflightEntry(current, now))
+          pipe.set(reqKey, payload, 'PX', this.reqTtlMs)
+          queuedCommands += 1
+        } else if (op.kind === 'finish_unflushed') {
+          // Request started and finished within the same 50ms micro-batch: skip
+          // inflight ZADD/ZREM & sess INCR/DECR churn; only persist recent bridge.
+          if (op.sampled && op.recentEntry) {
+            const recentReqKey = this.cache.redisKey(`${RECENT_REQ_PREFIX}${op.id}`)
+            pipe.set(recentReqKey, JSON.stringify(op.recentEntry), 'PX', this.recentTtlMs)
+            pipe.zadd(recentZsetKey, op.completedAt, op.id)
+            recentWritesInBatch += 1
+            queuedCommands += 2
+          }
+        } else if (op.kind === 'finish') {
+          if (op.sampled === false) {
+            // Unsampled in highConcurrencyMode: never inserted into live:inflight / live:req:*,
+            // only atomically decrement session concurrency counter when present.
+            if (op.sessionKey) {
+              const concKey = this.cache.redisKey(`${SESS_CONC_PREFIX}${op.sessionKey}`)
+              if (pipeSupportsEval) {
+                pipe.eval(DECR_SESSION_CONC_LUA, 1, concKey)
+                queuedCommands += 1
+              } else {
+                deferredSessDecrs.push(`${SESS_CONC_PREFIX}${op.sessionKey}`)
+              }
+            }
+          } else {
+            const recentJson = op.recentEntry ? JSON.stringify(op.recentEntry) : ''
+            const sessConcLogical = op.sessionKey
+              ? `${SESS_CONC_PREFIX}${op.sessionKey}`
+              : `${SESS_CONC_PREFIX}__none__`
+            const keys = [
+              inflightKey,
+              this.cache.redisKey(`${REQ_PREFIX}${op.id}`),
+              this.cache.redisKey(sessConcLogical),
+              recentZsetKey,
+              this.cache.redisKey(`${RECENT_REQ_PREFIX}${op.id}`),
+            ]
+            const args = [
+              op.id,
+              String(op.completedAt),
+              recentJson,
+              String(this.recentTtlMs),
+              op.sessionKey ? '1' : '0',
+            ]
+            if (recentJson) recentWritesInBatch += 1
+            if (pipeSupportsEval) {
+              pipe.eval(FINISH_REQUEST_LUA, 5, ...keys, ...args)
+              queuedCommands += 1
+            } else {
+              deferredLuaFinishes.push({
+                logicalKeys: [
+                  INFLIGHT_ZSET,
+                  `${REQ_PREFIX}${op.id}`,
+                  sessConcLogical,
+                  RECENT_ZSET,
+                  `${RECENT_REQ_PREFIX}${op.id}`,
+                ],
+                args,
+              })
+            }
+          }
+        }
+      }
+
+      if (hasInflightWrite) {
+        pipe.pexpire(inflightKey, this.reqTtlMs * 2)
+        queuedCommands += 1
+      }
+
+      if (recentWritesInBatch > 0) {
+        this._recentWritesSinceTrim += recentWritesInBatch
+        const trimDue =
+          this._lastRecentTrimAt === 0 ||
+          now - this._lastRecentTrimAt >= this.recentTrimIntervalMs ||
+          this._recentWritesSinceTrim >= this.recentMaxEntries
+        if (trimDue) {
+          this._lastRecentTrimAt = now
+          this._recentWritesSinceTrim = 0
+          pipe.zremrangebyscore(recentZsetKey, '-inf', now - this.recentTtlMs)
+          pipe.zremrangebyrank(recentZsetKey, 0, -(this.recentMaxEntries + 1))
+          pipe.pexpire(recentZsetKey, this.recentTtlMs * 2)
+          this._stats.periodicTrims += 1
+          queuedCommands += 3
+        }
+      }
+
+      if (queuedCommands > 0) {
+        await pipe.exec()
+        this._stats.batchesFlushed += 1
+        this._stats.pipelinedOps += ops.length
+      }
+
+      for (const item of deferredLuaFinishes) {
+        await this.cache.evalLua(FINISH_REQUEST_LUA, item.logicalKeys, item.args)
+      }
+      for (const sessKey of deferredSessDecrs) {
+        await this.cache.evalLua(DECR_SESSION_CONC_LUA, [sessKey], [])
+      }
+    } catch {
+      this.cache.l2Errors += 1
+    }
+  }
+
   /**
    * Register a newly started in-flight request.
-   * Writes `live:req:{id}` (TTL 300s), `ZADD live:inflight`, and optional session concurrency/activity.
+   * Updates local state synchronously and enqueues into the 50ms / 64-op Redis micro-batch pipeline.
    */
   async startRequest(requestId, entry = {}) {
     if (!requestId) return false
@@ -237,6 +641,14 @@ export class LiveLogCache {
       phase: entry.phase || 'routing',
       attempt_count: entry.attempt_count ?? 0,
     })
+
+    const highConc = this.isHighConcurrencyMode()
+    let sampled = true
+    if (highConc) {
+      this._sampleCounter += 1
+      sampled = this.highConcurrencySampleRate <= 1 || this._sampleCounter % this.highConcurrencySampleRate === 1
+      if (!sampled) this._stats.sampledOutStarts += 1
+    }
 
     const stored = {
       ...entry,
@@ -256,49 +668,41 @@ export class LiveLogCache {
       in_flight: true,
       _live: live,
       _sessionKey: sessionKey,
+      _redisSampled: sampled,
     }
 
-    // Track locally (used for microtask coalescing + Fail-Open fallback)
+    // Track locally (used for coalescing + Fail-Open fallback)
     const existedLocally = this._localInflight.has(id)
+    if (startedAt < this._lastInflightStartedAt) {
+      this._inflightOrderDirty = true
+    } else {
+      this._lastInflightStartedAt = startedAt
+    }
     this._localInflight.delete(id)
     this._localInflight.set(id, stored)
     if (sessionKey && !existedLocally) {
       this._localSessionConc.set(sessionKey, (this._localSessionConc.get(sessionKey) || 0) + 1)
-      this._localActiveSessions.set(sessionKey, now)
     }
     this._pruneLocalInflight(this.reqTtlMs, now)
 
-    if (this.cache?.hasRedis) {
-      try {
-        const pipe = this.cache.redis.pipeline()
-        const reqKey = this.cache.redisKey(`${REQ_PREFIX}${id}`)
-        const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
-        const serialized = JSON.stringify(formatInflightEntry(stored, startedAt))
-
-        pipe.set(reqKey, serialized, 'PX', this.reqTtlMs)
-        pipe.zadd(inflightKey, startedAt, id)
-        pipe.pexpire(inflightKey, this.reqTtlMs * 2)
-
-        if (sessionKey) {
-          const concKey = this.cache.redisKey(`${SESS_CONC_PREFIX}${sessionKey}`)
-          const activeKey = this.cache.redisKey(SESS_ACTIVE_ZSET)
-          pipe.incr(concKey)
-          pipe.expire(concKey, this.sessionConcTtlSec)
-          pipe.zadd(activeKey, now, sessionKey)
-          pipe.expire(activeKey, this.sessionActiveTtlSec)
-        }
-        await pipe.exec()
-      } catch {
-        this.cache.l2Errors += 1
-      }
+    if (this.cache?.hasRedis && (sampled || sessionKey)) {
+      this._pendingOps.set(id, {
+        kind: 'start',
+        id,
+        startedAt,
+        now,
+        sessionKey,
+        sampled,
+      })
+      this._scheduleMicroBatchFlush()
     }
 
     return true
   }
 
   /**
-   * Non-blocking phase/attempt/TTFT update with microtask coalescing.
-   * Multiple synchronous updates within the same event loop tick merge into 1 Redis write.
+   * Non-blocking phase/attempt/TTFT update coalesced into the 50ms micro-batch pipeline.
+   * Automatically skips `live:req:*` Redis writes when `highConcurrencyMode` is active.
    */
   updatePhase(requestId, patch = {}) {
     if (!requestId || !patch || typeof patch !== 'object') return
@@ -346,44 +750,37 @@ export class LiveLogCache {
       in_flight: true,
       _live: nextLive,
       _sessionKey: existing._sessionKey,
+      _redisSampled: existing._redisSampled,
     }
     this._localInflight.set(id, next)
 
     if (!this.cache?.hasRedis) return
-    if (this._scheduledFlushes.has(id)) return
+    if (this.isHighConcurrencyMode() || existing._redisSampled === false) {
+      this._stats.skippedPhaseWrites += 1
+      return
+    }
 
-    this._scheduledFlushes.add(id)
-    queueMicrotask(() => {
-      this._scheduledFlushes.delete(id)
-      if (this._finishedGuard.has(id)) return
-      const current = this._localInflight.get(id)
-      if (!current || !this.cache?.hasRedis) return
+    // If a start or phase op for this requestId is already queued in the current
+    // micro-batch, the flush reads the latest `_localInflight.get(id)` automatically.
+    const queued = this._pendingOps.get(id)
+    if (queued) return
 
-      const rKey = this.cache.redisKey(`${REQ_PREFIX}${id}`)
-      const payload = JSON.stringify(formatInflightEntry(current, Date.now()))
-      const p = Promise.resolve()
-        .then(() => this.cache.redis.set(rKey, payload, 'PX', this.reqTtlMs))
-        .catch(() => {
-          this.cache.l2Errors += 1
-        })
-        .finally(() => {
-          this._activeFlushPromises.delete(p)
-        })
-      this._activeFlushPromises.add(p)
-    })
+    this._pendingOps.set(id, { kind: 'phase', id })
+    this._scheduleMicroBatchFlush()
   }
 
   /**
    * Mark a request finished:
-   * - Removes from `live:inflight` & deletes `live:req:{id}`
-   * - Atomically decrements `live:sess:conc:{sessionKey}` (DEL if <= 0)
-   * - Writes completed summary into bounded `live:recent` (TTL 15s, max 500) to bridge write-behind delay
+   * - Updates local inflight/session/recent maps immediately
+   * - Coalesces into the 50ms / 64-op Redis micro-batch pipeline (canceling inflight
+   *   churn when start+finish land in the same window; periodic `live:recent` trimming
+   *   runs every 5s instead of per-finish ZREMRANGEBYRANK)
    */
   async finishRequest(requestId, completedSummary = null) {
     if (!requestId) return false
     const id = String(requestId)
+    const alreadyFinished = this._finishedGuard.has(id)
     this._rememberFinished(id)
-    this._scheduledFlushes.delete(id)
 
     const prev = this._localInflight.get(id) || null
     if (prev) {
@@ -393,6 +790,7 @@ export class LiveLogCache {
 
     const now = Date.now()
     const sessionKey = prev?._sessionKey || resolveSessionKey(completedSummary)
+    const sampled = prev ? prev._redisSampled !== false : true
     let recentEntry = null
     if (completedSummary && typeof completedSummary === 'object') {
       const completedAt = Number(completedSummary.completed_at) || now
@@ -408,42 +806,156 @@ export class LiveLogCache {
         completed_at: completedAt,
         created_at: completedSummary.created_at || new Date(completedAt).toISOString(),
       })
-      if (sessionKey) {
-        this._localActiveSessions.set(sessionKey, completedAt)
-      }
+      // Always maintain bounded local recent buffer for immediate Fail-Open resilience.
+      this._storeLocalRecent(id, recentEntry, completedAt)
     }
 
     if (this.cache?.hasRedis) {
       const completedAt = recentEntry?.completed_at || now
-      const recentJson = recentEntry ? JSON.stringify(recentEntry) : ''
-      const sessConcKey = sessionKey ? `${SESS_CONC_PREFIX}${sessionKey}` : `${SESS_CONC_PREFIX}__none__`
-      const luaRes = await this.cache.evalLua(
-        FINISH_REQUEST_LUA,
-        [INFLIGHT_ZSET, `${REQ_PREFIX}${id}`, sessConcKey, RECENT_ZSET, `${RECENT_REQ_PREFIX}${id}`],
-        [
+      const prevPending = this._pendingOps.get(id)
+      if (prevPending?.kind === 'start') {
+        // Start was not flushed to Redis yet: collapse start+finish to eliminate
+        // live:inflight and sess:conc INCR/DECR round-trips completely.
+        if (prevPending.sampled && recentEntry) {
+          this._pendingOps.set(id, {
+            kind: 'finish_unflushed',
+            id,
+            completedAt,
+            recentEntry,
+            sessionKey,
+            sampled: prevPending.sampled,
+          })
+          this._scheduleMicroBatchFlush()
+        } else {
+          this._pendingOps.delete(id)
+        }
+      } else if (sampled === false && alreadyFinished) {
+        // Idempotent guard for duplicate finish on unsampled high-concurrency request.
+      } else {
+        this._pendingOps.set(id, {
+          kind: 'finish',
           id,
-          String(completedAt),
-          recentJson,
-          String(this.recentTtlMs),
-          String(this.recentMaxEntries),
-          sessionKey ? '1' : '0',
-        ],
-      )
-      if (luaRes != null) return true
+          completedAt,
+          recentEntry: sampled ? recentEntry : null,
+          sessionKey,
+          sampled,
+        })
+        this._scheduleMicroBatchFlush()
+      }
     }
 
-    // Fallback (no Redis or Redis error): keep completed summary in local recent buffer
-    if (recentEntry) {
-      this._storeLocalRecent(id, recentEntry, recentEntry.completed_at || now)
-    }
     return true
   }
 
-  /** Wait for any queued microtask phase flushes (useful for tests & graceful shutdown). */
+  /**
+   * Synchronously drain all queued micro-batch Redis operations and await all
+   * in-flight pipeline flushes (guarantees determinism for tests & graceful shutdown).
+   */
   async flushPending() {
-    await Promise.resolve()
-    if (this._activeFlushPromises.size > 0) {
-      await Promise.allSettled([...this._activeFlushPromises])
+    this._clearFlushTimer()
+    for (;;) {
+      if (this._pendingOps.size > 0) {
+        this._dispatchPendingBatch()
+      }
+      if (this._activeFlushPromises.size > 0) {
+        await Promise.allSettled([...this._activeFlushPromises])
+        continue
+      }
+      if (this._pendingOps.size === 0) break
+    }
+    this._listCache.clear()
+  }
+
+  async _fetchRedisLiveAndRecent(fetchCap, ageLimit, includeRecent, now) {
+    try {
+      const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
+      const recentKey = this.cache.redisKey(RECENT_ZSET)
+      const inflightCutoff = now - ageLimit
+      const recentCutoff = now - this.recentTtlMs
+      const shouldPrune =
+        this._lastReadPruneAt === 0 ||
+        now < this._lastReadPruneAt ||
+        now - this._lastReadPruneAt >= this.readPruneIntervalMs ||
+        ageLimit < this.reqTtlMs
+
+      const pipe = this.cache.redis.pipeline()
+      let idx = 0
+      if (shouldPrune) {
+        pipe.zremrangebyscore(inflightKey, '-inf', inflightCutoff)
+        idx += 1
+      }
+      const inflightIdx = idx
+      pipe.zrevrange(inflightKey, 0, fetchCap - 1)
+      idx += 1
+      let recentIdx = -1
+      if (includeRecent) {
+        if (shouldPrune) {
+          pipe.zremrangebyscore(recentKey, '-inf', recentCutoff)
+          idx += 1
+        }
+        recentIdx = idx
+        pipe.zrevrange(recentKey, 0, fetchCap - 1)
+        idx += 1
+      }
+      const results = await pipe.exec()
+      if (shouldPrune) this._lastReadPruneAt = now
+
+      const inflightIds =
+        !results?.[inflightIdx]?.[0] && Array.isArray(results?.[inflightIdx]?.[1]) ? results[inflightIdx][1] : []
+      const recentIds =
+        recentIdx >= 0 && !results?.[recentIdx]?.[0] && Array.isArray(results?.[recentIdx]?.[1])
+          ? results[recentIdx][1]
+          : []
+
+      const allKeys = [
+        ...inflightIds.map((id) => this.cache.redisKey(`${REQ_PREFIX}${id}`)),
+        ...recentIds.map((id) => this.cache.redisKey(`${RECENT_REQ_PREFIX}${id}`)),
+      ]
+
+      const rawValues = allKeys.length ? await this.cache.redis.mget(...allKeys) : []
+      const inflightItems = []
+      const recentItems = []
+
+      const orphanInflightIds = []
+      for (let i = 0; i < inflightIds.length; i += 1) {
+        const raw = rawValues[i]
+        if (!raw) {
+          orphanInflightIds.push(inflightIds[i])
+          continue
+        }
+        try {
+          const parsed = JSON.parse(raw)
+          const started = Number(parsed.started_at ?? parsed._live?.started_at) || 0
+          if (started < inflightCutoff) {
+            orphanInflightIds.push(inflightIds[i])
+            continue
+          }
+          const formatted = formatInflightEntry(parsed, now)
+          if (formatted) inflightItems.push(formatted)
+        } catch {
+          orphanInflightIds.push(inflightIds[i])
+        }
+      }
+      if (orphanInflightIds.length) {
+        this.cache.redis.zrem(inflightKey, ...orphanInflightIds).catch(() => {})
+      }
+
+      const offset = inflightIds.length
+      for (let i = 0; i < recentIds.length; i += 1) {
+        const raw = rawValues[offset + i]
+        if (!raw) continue
+        try {
+          const parsed = JSON.parse(raw)
+          const completedAt = Number(parsed.completed_at) || Date.parse(parsed.created_at) || 0
+          if (completedAt < recentCutoff) continue
+          const formatted = formatRecentEntry(parsed)
+          if (formatted) recentItems.push(formatted)
+        } catch {}
+      }
+      return { inflightItems, recentItems }
+    } catch {
+      this.cache.l2Errors += 1
+      return { inflightItems: null, recentItems: null }
     }
   }
 
@@ -471,77 +983,47 @@ export class LiveLogCache {
           : null
     const fetchCap = ownerFilter ? Math.min(500, cap * 4) : cap
 
+    if (this.cache?.hasRedis && this._pendingOps.size > 0) {
+      await this.flushPending()
+    }
+
     let inflightItems = null
     let recentItems = null
 
     if (this.cache?.hasRedis) {
-      try {
-        const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
-        const recentKey = this.cache.redisKey(RECENT_ZSET)
-        const inflightCutoff = now - ageLimit
-        const recentCutoff = now - this.recentTtlMs
-
-        const pipe = this.cache.redis.pipeline()
-        pipe.zremrangebyscore(inflightKey, '-inf', inflightCutoff)
-        pipe.zrevrange(inflightKey, 0, fetchCap - 1)
-        if (includeRecent) {
-          pipe.zremrangebyscore(recentKey, '-inf', recentCutoff)
-          pipe.zrevrange(recentKey, 0, fetchCap - 1)
+      const cacheKey = `${fetchCap}:${includeRecent ? 1 : 0}:${ageLimit}`
+      const cached = this.listCacheTtlMs > 0 ? this._listCache.get(cacheKey) : null
+      if (cached && now >= cached.at && now - cached.at < this.listCacheTtlMs) {
+        inflightItems = cached.inflightItems
+        recentItems = cached.recentItems
+      } else {
+        let pendingRead = this._listInflight.get(cacheKey)
+        if (!pendingRead) {
+          pendingRead = this._fetchRedisLiveAndRecent(fetchCap, ageLimit, includeRecent, now)
+            .then((res) => {
+              if (res.inflightItems !== null && this.listCacheTtlMs > 0) {
+                if (this._listCache.size >= MAX_LIST_CACHE_ENTRIES) {
+                  const oldest = this._listCache.keys().next().value
+                  if (oldest !== undefined) this._listCache.delete(oldest)
+                }
+                this._listCache.set(cacheKey, {
+                  at: now,
+                  inflightItems: res.inflightItems,
+                  recentItems: res.recentItems,
+                })
+              }
+              return res
+            })
+            .finally(() => {
+              if (this._listInflight.get(cacheKey) === pendingRead) {
+                this._listInflight.delete(cacheKey)
+              }
+            })
+          this._listInflight.set(cacheKey, pendingRead)
         }
-        const results = await pipe.exec()
-
-        const inflightIds = !results?.[1]?.[0] && Array.isArray(results?.[1]?.[1]) ? results[1][1] : []
-        const recentIds = includeRecent && !results?.[3]?.[0] && Array.isArray(results?.[3]?.[1]) ? results[3][1] : []
-
-        const allKeys = [
-          ...inflightIds.map((id) => this.cache.redisKey(`${REQ_PREFIX}${id}`)),
-          ...recentIds.map((id) => this.cache.redisKey(`${RECENT_REQ_PREFIX}${id}`)),
-        ]
-
-        const rawValues = allKeys.length ? await this.cache.redis.mget(...allKeys) : []
-        inflightItems = []
-        recentItems = []
-
-        const orphanInflightIds = []
-        for (let i = 0; i < inflightIds.length; i += 1) {
-          const raw = rawValues[i]
-          if (!raw) {
-            orphanInflightIds.push(inflightIds[i])
-            continue
-          }
-          try {
-            const parsed = JSON.parse(raw)
-            const started = Number(parsed.started_at ?? parsed._live?.started_at) || 0
-            if (started < inflightCutoff) {
-              orphanInflightIds.push(inflightIds[i])
-              continue
-            }
-            const formatted = formatInflightEntry(parsed, now)
-            if (formatted) inflightItems.push(formatted)
-          } catch {
-            orphanInflightIds.push(inflightIds[i])
-          }
-        }
-        if (orphanInflightIds.length) {
-          this.cache.redis.zrem(inflightKey, ...orphanInflightIds).catch(() => {})
-        }
-
-        const offset = inflightIds.length
-        for (let i = 0; i < recentIds.length; i += 1) {
-          const raw = rawValues[offset + i]
-          if (!raw) continue
-          try {
-            const parsed = JSON.parse(raw)
-            const completedAt = Number(parsed.completed_at) || Date.parse(parsed.created_at) || 0
-            if (completedAt < recentCutoff) continue
-            const formatted = formatRecentEntry(parsed)
-            if (formatted) recentItems.push(formatted)
-          } catch {}
-        }
-      } catch {
-        this.cache.l2Errors += 1
-        inflightItems = null
-        recentItems = null
+        const fetched = await pendingRead
+        inflightItems = fetched.inflightItems
+        recentItems = fetched.recentItems
       }
     }
 
@@ -607,6 +1089,9 @@ export class LiveLogCache {
   /** Total currently in-flight requests (after pruning timed-out orphans). */
   async getInflightCount({ maxAgeMs = this.reqTtlMs, now = Date.now() } = {}) {
     const ageLimit = Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs)
+    if (this.cache?.hasRedis && this._pendingOps.size > 0) {
+      await this.flushPending()
+    }
     if (this.cache?.hasRedis) {
       try {
         const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
@@ -615,7 +1100,14 @@ export class LiveLogCache {
         pipe.zcard(inflightKey)
         const results = await pipe.exec()
         const [err, card] = results?.[1] || []
-        if (!err && card != null) return Math.max(0, Number(card) || 0)
+        if (!err && card != null) {
+          const redisCount = Math.max(0, Number(card) || 0)
+          if (this.isHighConcurrencyMode()) {
+            this._pruneLocalInflight(ageLimit, now)
+            return Math.max(redisCount, this._localInflight.size)
+          }
+          return redisCount
+        }
       } catch {
         this.cache.l2Errors += 1
       }
@@ -633,6 +1125,10 @@ export class LiveLogCache {
     if (!Array.isArray(sessionKeys) || !sessionKeys.length) return out
     const unique = [...new Set(sessionKeys.filter((k) => k != null && k !== '').map(String))]
     if (!unique.length) return out
+
+    if (this.cache?.hasRedis && this._pendingOps.size > 0) {
+      await this.flushPending()
+    }
 
     if (this.cache?.hasRedis) {
       try {
@@ -656,51 +1152,19 @@ export class LiveLogCache {
     return out
   }
 
-  /**
-   * Return session keys active within `windowMs`, ordered most-recent first.
-   * @returns {Promise<string[]>}
-   */
-  async getActiveSessionKeys(windowMs = 300_000, { limit = 200, now = Date.now() } = {}) {
-    const win = Math.max(1_000, Number(windowMs) || 300_000)
-    const cap = Math.max(1, Math.min(1_000, Number(limit) || 200))
-    const minScore = now - win
-
-    if (this.cache?.hasRedis) {
-      try {
-        const activeKey = this.cache.redisKey(SESS_ACTIVE_ZSET)
-        const pruneBefore = now - Math.max(win, this.sessionActiveTtlSec * 1000)
-        const pipe = this.cache.redis.pipeline()
-        pipe.zremrangebyscore(activeKey, '-inf', pruneBefore)
-        pipe.zrevrangebyscore(activeKey, '+inf', minScore, 'LIMIT', 0, cap)
-        const results = await pipe.exec()
-        const [err, keys] = results?.[1] || []
-        if (!err && Array.isArray(keys)) {
-          return keys.map(String)
-        }
-      } catch {
-        this.cache.l2Errors += 1
-      }
-    }
-
-    const pruneBefore = now - Math.max(win, this.sessionActiveTtlSec * 1000)
-    const active = []
-    for (const [k, ts] of this._localActiveSessions) {
-      if (ts < pruneBefore) {
-        this._localActiveSessions.delete(k)
-      } else if (ts >= minScore) {
-        active.push([k, ts])
-      }
-    }
-    active.sort((a, b) => b[1] - a[1])
-    return active.slice(0, cap).map(([k]) => k)
-  }
-
   clearLocal() {
+    this._clearFlushTimer()
+    this._pendingOps.clear()
     this._localInflight.clear()
+    this._lastInflightStartedAt = -Infinity
+    this._inflightOrderDirty = false
     this._localRecent.clear()
     this._localSessionConc.clear()
-    this._localActiveSessions.clear()
-    this._scheduledFlushes.clear()
     this._finishedGuard.clear()
+    this._listCache.clear()
+    this._listInflight.clear()
+    this._lastReadPruneAt = 0
+    this._lastRecentTrimAt = 0
+    this._recentWritesSinceTrim = 0
   }
 }

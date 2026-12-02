@@ -80,6 +80,8 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 
@@ -118,6 +120,7 @@ fn boot_pool(
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: telemetry,
+        sticky_reset_watermarks: vec![],
     });
     eng
 }
@@ -952,6 +955,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
             },
         ],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // 1st request gets single probe on `soon`
@@ -1018,6 +1022,105 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
     let r3 = eng.acquire(req("r3", "p1", "m", "s3")).await.unwrap();
     assert_eq!(r3.selected_node.node_key, "claude_vm:n1");
     release_ok(&eng, &r3.lease_id);
+}
+
+#[tokio::test]
+async fn idempotency_cache_rejects_released_acquire_lease() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![node_cfg("claude_vm:n1", "n1", 8, 10, 1, 1)],
+        vec![],
+    );
+    let request = req("released", "p1", "m", "s1");
+    let lease = eng.acquire(request.clone()).await.unwrap();
+    release_ok(&eng, &lease.lease_id);
+    assert_eq!(
+        eng.acquire(request).await.unwrap_err().code(),
+        ErrorCode::LeaseNotFound
+    );
+    assert_eq!(eng.node_inflight("claude_vm:n1"), 0);
+    let fresh = eng.acquire(req("fresh", "p1", "m", "s1")).await.unwrap();
+    assert_ne!(fresh.lease_id, lease.lease_id);
+    release_ok(&eng, &fresh.lease_id);
+}
+
+#[tokio::test]
+async fn idempotency_cache_rejects_released_switch_lease() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 8, 10, 1, 1),
+            node_cfg("claude_vm:n2", "n2", 8, 10, 1, 1),
+        ],
+        vec![],
+    );
+    let first = eng.acquire(req("switch", "p1", "m", "s1")).await.unwrap();
+    let mut next = req("switch", "p1", "m", "s1");
+    next.attempt_no = 2;
+    let request = SwitchRequest {
+        release_lease_id: first.lease_id,
+        failure: FailureReport {
+            http_status: 400,
+            error_class: ErrorClass::Client4xx,
+            ..Default::default()
+        },
+        next_attempt: next,
+    };
+    let switched = eng.switch(request.clone()).await.unwrap();
+    assert_eq!(
+        eng.switch(request.clone()).await.unwrap().lease_id,
+        switched.lease_id
+    );
+    release_ok(&eng, &switched.lease_id);
+    assert_eq!(
+        eng.switch(request).await.unwrap_err().code(),
+        ErrorCode::LeaseNotFound
+    );
+    assert_eq!(
+        eng.node_inflight("claude_vm:n1") + eng.node_inflight("claude_vm:n2"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn idempotency_cache_rejects_expired_lease_before_reaping() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions {
+            lease_ttl_ms: 1,
+            ..Default::default()
+        },
+        pool,
+        vec![node_cfg("claude_vm:n1", "n1", 8, 10, 1, 1)],
+        vec![],
+    );
+    let request = req("expired", "p1", "m", "s1");
+    let lease = eng.acquire(request.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        eng.acquire(request).await.unwrap_err().code(),
+        ErrorCode::LeaseNotFound
+    );
+    release_ok(&eng, &lease.lease_id);
 }
 
 #[tokio::test]
@@ -1133,6 +1236,7 @@ async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_gates() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     assert_eq!(boot2.orphans_reaped, 1);
@@ -1339,6 +1443,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
             updated_at_ms: now,
         }],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!
@@ -1714,5 +1819,54 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             "case {i} ({outcome:?}) must keep session stick"
         );
         assert_eq!(sticks.bindings[0].node_key, "claude_vm:n1");
+    }
+}
+
+#[tokio::test]
+async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify_it() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
+        vec![],
+    );
+    let lease = eng.acquire(req("timeout", "p1", "m", "s1")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let before = eng.node_health_snapshot("claude_vm:n1");
+    assert!(before.0 > 0, "real timeouts still cool the node");
+    for (i, status) in [200, 502].into_iter().enumerate() {
+        let probe = eng
+            .acquire(req(&format!("probe-{i}"), "p1", "m", "s1"))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: probe.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(status),
+            error_class: Some(ErrorClass::RequestProtocol),
+            error_signature: Some("gemini_inference_invalid_output".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+        assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before);
     }
 }

@@ -4,9 +4,10 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { isDbOpen, getDb } from '../db/database.mjs'
+import { isDbOpen, getDb, withTransaction } from '../db/database.mjs'
 import { atomicWriteJson, invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
 import { removeVmFromDb } from './vm-db-sync.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 const ID_MAX = 64
 
@@ -57,13 +58,14 @@ export function retargetVmId(fromId, toId) {
   if (!isDbOpen()) return
   const db = getDb()
   const tables = tableNames(db)
-  const tx = db.transaction(() => {
+  withTransaction(db, () => {
     const move = (table) => {
       if (!tables.has(table) || !columnNames(db, table).has('vm_id')) return
       db.prepare(`UPDATE ${table} SET vm_id = ? WHERE vm_id = ?`).run(toId, fromId)
     }
     move('accounts')
     move('account_runtime')
+    move('codex_slot_runtime')
     move('sticky_sessions')
     if (tables.has('proxies') && columnNames(db, 'proxies').has('bound_vm_id')) {
       db.prepare('UPDATE proxies SET bound_vm_id = ? WHERE bound_vm_id = ?').run(toId, fromId)
@@ -87,7 +89,7 @@ export function retargetVmId(fromId, toId) {
       }
     }
   })
-  tx()
+  getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
 
 /**

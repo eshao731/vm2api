@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.11.28-system-prompt",
-  "crag_release": "payload-2026.11.28-crag-3.1.31",
+  "release": "payload-2026.12.02-cli-node-prompt-spec-ndjson-v1",
+  "crag_release": "payload-2026.12.02-crag-5.0.3",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -40,27 +40,27 @@
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
   "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.11.28-gemini-0.5.4",
+    "tag": "payload-2026.12.02-gemini-0.6.5",
     "assets": {
       "craggemini": {
-        "size": 1478952,
-        "sha256": "ef8503dfbf4478ab32acd936864f0acf72bdad9aef25131a08e1ee187a4ca3d2"
+        "size": 1046952,
+        "sha256": "b0b97ea6e6c8e037df115944abb3728f2d34eade715db7f42d0858ae37acbbe6"
       },
       "craggemini.payload.enc": {
-        "size": 8943260,
-        "sha256": "5fe46565da58b77a61bbadb764f777fb015bef614cc121a03131257780701391"
+        "size": 6370236,
+        "sha256": "77b4c65bdca1cdb692469dd589cc02bdae9cb78caea39a106dd29e9ccafa6f6f"
       },
       "libagy_bridge.so": {
-        "size": 1059560,
-        "sha256": "e0c21b2b1af92d5d8537b0e94a0be0fd56524d2e6f94b291384b152948da0524"
+        "size": 685088,
+        "sha256": "02573663dce39c1261b2d12dd2159eee0fb531cbbbc2ea6585b072c1a0db1d3d"
       },
       "crag-license-public.pem": {
         "size": 113,
         "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
       },
       "manifest.json": {
-        "size": 2131,
-        "sha256": "9eb7bc6b3c3dae98fc8502441f9a0aa8a7ee36eaf065b160db717a89bacc3d04"
+        "size": 3149,
+        "sha256": "111cbb1d33d3a5855fe0b044538b3befeb9f82150680aef22548666ea0ebcee4"
       }
     }
   },
@@ -68,20 +68,20 @@
     {
       "path": "bin/kin-kernel",
       "asset": "kin-kernel",
-      "size": 13333064,
-      "sha256": "9b944aaaf2e155ab082b7df182207d9caec522f262969527feca0032610fcbc9"
+      "size": 13283576,
+      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
     },
     {
       "path": "bin/kin-codex-kernel",
       "asset": "kin-codex-kernel",
-      "size": 5981528,
-      "sha256": "95727081222f4096e9e63d29e6c9c2e009ff00365a70add30a885063fe7f9993"
+      "size": 15782032,
+      "sha256": "443067cf96e92ca4be501e3f652f31e4517653da39fed3971a3629e8baaec80f"
     },
     {
       "path": "bin/kin-oauth-auth",
       "asset": "kin-oauth-auth",
-      "size": 11559096,
-      "sha256": "41bbcd57737e8dd3b65a1aafc9bc523d15bf316605a60dfa3e6841bbdc5f0f16"
+      "size": 11591864,
+      "sha256": "83d300d0f8d8b2406287802a7e5fe48bb11e8320c6f8d4001c47e3462b4b4129"
     },
     {
       "path": "bin/kin-computer",
@@ -110,14 +110,14 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27936880,
-      "sha256": "ea2a8c119330caa3832e57319d833a035fb12f51ae1884b2e3346435a007a1fb"
+      "size": 27948156,
+      "sha256": "0e39aa1d4b3172f9251bb44948934fc5b6fb6fc8d9ffc5ecc0dbc0e07e81730c"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
       "asset": "kin-kernel",
-      "size": 13333064,
-      "sha256": "9b944aaaf2e155ab082b7df182207d9caec522f262969527feca0032610fcbc9"
+      "size": 13283576,
+      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
     },
     {
       "path": "share/wrap-cli/glibc239/ld-linux-x86-64.so.2",
@@ -152,8 +152,8 @@
     {
       "path": "share/crag/kernels/v2/amd64/LICENSES.txt",
       "asset": "crag-v2-amd64-LICENSES.txt",
-      "size": 532,
-      "sha256": "293eb5e04adad85199581a3984529cffd3653ae0aa3f2c4eaaf61459429e80fc"
+      "size": 534,
+      "sha256": "26dd589573b28cbb6f21847d6b00ae43367089799d6204f84a12782fb923480c"
     },
     {
       "path": "share/crag/kernels/v2/amd64/claude-code-2.1.321/LICENSE.md",
@@ -175,39 +175,39 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v3.1.31-crag-v2",
-      "size": 930752,
-      "sha256": "9f8c1e38e9f2f7ddefa8d97e31fa6775a063672b9b41ced5e2f42998cfbf0cf0"
+      "asset": "crag-v2-amd64-v5.0.3-crag-v2",
+      "size": 819256,
+      "sha256": "b43102fe9f70c238d8ea7bfc407ff4f5011217fe029e17c8e0db51746a355810"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v3.1.31-crag-v2.payload.enc",
-      "size": 11106644,
-      "sha256": "98a50e2eef70b89807f3453050278f1eef98d8eb363d5d2caf089eb307c5c2e8"
+      "asset": "crag-v2-amd64-v5.0.3-crag-v2.payload.enc",
+      "size": 9091852,
+      "sha256": "49fdfcc0520cbed356f05b9492b682f4a1465aa77829624f63457da3b29ad8a6"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
       "asset": "crag-v2-amd64-kernel.json.example",
-      "size": 1220,
-      "sha256": "2884cc5e8e64be93ea1587bac7b23eca44ba2b0adb21fac8aabe4008b17c9bc5"
+      "size": 1255,
+      "sha256": "e9c27b490d4e06a6b340ade96ae2fea2bb57ed14fa6f9c7e7601f446d005bc13"
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v3.1.31-manifest.json",
-      "size": 3046,
-      "sha256": "270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0"
+      "asset": "crag-v2-amd64-v5.0.3-manifest.json",
+      "size": 3166,
+      "sha256": "e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
-      "size": 15748,
-      "sha256": "ee7ca2fce548bc4b35ad4236c9a36d76d38e55315cb5175faec454952582e731"
+      "size": 15874,
+      "sha256": "1f5cce1c9491f03ceeeffcafa80db4bcbff8f5042fa86ef344c97bcf3b62062d"
     },
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 168956657,
-      "sha256": "58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9"
+      "size": 166905386,
+      "sha256": "65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b"
     }
   ]
 }

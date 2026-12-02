@@ -110,7 +110,9 @@ test('Fail-Closed crag_prompt_replace_empty_unsupported fails over across mixed 
 
   // Mixed pool: old slot (no prompt_replace_empty) fails over directly to headless slot without retrying old slot.
   const seen = []
+  const failures = []
   const mixedRt = createMockSchedulerRuntime({
+    onSwitch: ({ body }) => failures.push(body.failure),
     nodes: [
       { nodeType: 'claude_vm', nodeId: 'vm-old', nodeKey: 'claude_vm:vm-old', maxConcurrency: 4, priority: 10 },
       { nodeType: 'claude_vm', nodeId: 'vm-3126', nodeKey: 'claude_vm:vm-3126', maxConcurrency: 4, priority: 5 },
@@ -166,6 +168,9 @@ test('Fail-Closed crag_prompt_replace_empty_unsupported fails over across mixed 
     }),
   })
   assert.equal(mixedRes.ok, true)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].error_class, 'request_protocol')
+  assert.equal(failures[0].http_status, 503)
   assert.deepEqual(
     seen,
     ['vm-old', 'vm-3126'],
@@ -287,9 +292,11 @@ test('512m Max 20x headless slot aligns capacity across watchdog, pool-scheduler
     'inherited global crag dataplane must resolve 20 headless seats even with cold healthCache',
   )
 
-  // (c) SlotCapacityReconciler keeps 512m headless container (including pre-migration VMs whose vm.dataplane='wrap').
+  // (c) Default CRAG v2 Max 20x targets native_multisession 3g; explicit co_located_256m & pre-migration wrap slots stay at 512m without bloating to 8g.
   const raised = []
-  assert.equal(slotCapacityTarget(vmWithPersistedCaps, {}).memory, '512m')
+  assert.equal(slotCapacityTarget(vmWithPersistedCaps, {}).memory, '3g')
+  const coLocatedHeadlessVm = { ...vmWithoutPersistedCaps, shm_profile: 'co_located_256m' }
+  assert.equal(slotCapacityTarget({ ...vmWithPersistedCaps, shm_profile: 'co_located_256m' }, {}).memory, '512m')
   const preMigrationCragVm = {
     ...vmWithoutPersistedCaps,
     dataplane: 'wrap',
@@ -297,7 +304,7 @@ test('512m Max 20x headless slot aligns capacity across watchdog, pool-scheduler
   }
   const reconciler = createSlotCapacityReconciler({
     projectRoot: tmpDir,
-    listTargets: () => [vmWithoutPersistedCaps, preMigrationCragVm],
+    listTargets: () => [coLocatedHeadlessVm, preMigrationCragVm],
     readStats: async () => ({ memoryBytes: 512 * 1024 * 1024, oomKills: 0, pidsMaxHits: 0 }),
     raiseMemory: async (_root, _vm, mem) => {
       raised.push(mem)
@@ -307,7 +314,11 @@ test('512m Max 20x headless slot aligns capacity across watchdog, pool-scheduler
     hostMemory: () => ({ totalBytes: 32 * 1024 ** 3, availableBytes: 24 * 1024 ** 3 }),
   })
   await reconciler.tick()
-  assert.deepEqual(raised, [], 'reconciler must not bloat a 512m headless Max 20x slot to 8g')
+  assert.deepEqual(
+    raised,
+    [],
+    'reconciler must not bloat a 512m co_located_256m / pre-migration headless Max 20x slot to 8g',
+  )
 
   // (d) /api/panel/pools: global dataplane:'crag' -> runtimeKindOfVm returns 'crag' (D1 warns, no 400);
   //     buildEnrichedMember reads poolSnap.seats[vmId] and effectiveSlotCount / maxConcurrency.

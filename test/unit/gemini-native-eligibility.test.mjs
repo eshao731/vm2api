@@ -30,17 +30,13 @@ test('per-run CLI eligibility survives native failure, host transport and public
   })
   const exit = once(child, 'exit')
   const pool = new PoolScheduler()
-  let clock = 1000
-  pool.unitCircuit.now = () => clock
-  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 1000 })
   const accountId = 'gemini:gemini-log-fixture'
-  pool.unitCircuit.recordFailure(accountId)
-  clock = 2001
+  const runtime = createMockSchedulerRuntime({ poolScheduler: pool })
   const scheduler = createGeminiScheduler({
     callHost: callGeminiHost,
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
     poolScheduler: pool,
-    schedulerRuntime: createMockSchedulerRuntime({ poolScheduler: pool }),
+    schedulerRuntime: runtime,
   })
   const handler = createGeminiPublicHandler({
     scheduler,
@@ -74,7 +70,7 @@ test('per-run CLI eligibility survives native failure, host transport and public
     const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'gemini-test', messages: [{ role: 'user', content: 'hello' }] }),
+      body: JSON.stringify({ model: 'gemini-3.8-flash', messages: [{ role: 'user', content: 'hello' }] }),
       signal: AbortSignal.timeout(10_000),
     })
     const body = await response.json()
@@ -84,12 +80,13 @@ test('per-run CLI eligibility survives native failure, host transport and public
       JSON.stringify(body),
       /fixture-secret|fixture-private-prompt|server_oauth|not eligible for Antigravity/,
     )
-    assert.deepEqual(pool.unitCircuit.inspect(accountId), {
-      ok: false,
-      reason: 'circuit_open',
-      until: 3001,
-      state: 'open',
-    })
+    // Gemini no longer drives the JS unit circuit (#2461): the eligibility failure reaches the scheduler through the
+    // lease release, and the JS circuit stays untouched.
+    assert.equal(runtime.failures.length, 1)
+    assert.equal(runtime.failures[0].nodeKey, 'gemini_env:gemini-log-fixture')
+    assert.equal(runtime.failures[0].failure.error_class, 'auth_error')
+    assert.equal(runtime.failures[0].failure.error_signature, 'gemini_location_unsupported')
+    assert.equal(pool.unitCircuit.snapshot(accountId).failures, 0)
     assert.equal(pool.inflight.size, 0)
   } finally {
     server.closeAllConnections()

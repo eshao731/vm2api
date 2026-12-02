@@ -11,19 +11,16 @@ import {
   adoptProviderResponseHeaders,
   opaque429Tracker,
   poolOverloadedError,
-  sessionCircuitDedupe,
   vmTimeoutTracker,
 } from '../../src/lib/pool/failover-runner.mjs'
 import {
   PoolScheduler,
   accountIdOf,
   familyLimitsOf,
-  filterByHostMemory,
   formatPoolSelectionSummary,
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
-  seatHomes,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
@@ -32,6 +29,16 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
+import { atomicWriteJson, setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
+import {
+  flushVmDbSyncAsync,
+  resetVmDbSyncState,
+  setVmDbSyncPgPool,
+  startVmWatch,
+  stopVmWatch,
+  syncVmFile,
+} from '../../src/lib/vm/vm-db-sync.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -179,6 +186,32 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
+  assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
+  assert.equal(pool.kernelLeaseStats, undefined, 'legacy KernelLeaseStats must remain removed')
+
+  for (const legacy of ['weighted-round-robin', 'round-robin', 'lru', 'fill-first', 'nope']) {
+    assert.equal(normalizePoolRouting({ strategy: legacy }).strategy, 'balanced')
+  }
+  const deadStored = normalizePoolRouting({
+    max_waiters_per_account: 100,
+    seat_grace_ms: 999999,
+    seat_budget_reserve_pct: 0.9,
+    kernel_lease_queue_grace_ms: 999999,
+    kernel_lease: 'observe',
+  })
+  assert.equal(Object.hasOwn(deadStored, 'max_waiters_per_account'), false)
+  assert.equal(deadStored.seat_grace_ms, 999999)
+  assert.equal(deadStored.seat_budget_reserve_pct, 0.9)
+  assert.equal(deadStored.kernel_lease_queue_grace_ms, 999999)
+  assert.equal(deadStored.kernel_lease, 'observe')
+  for (const deadDefault of [
+    'seat_grace_ms',
+    'seat_budget_reserve_pct',
+    'kernel_lease_queue_grace_ms',
+    'kernel_lease',
+  ]) {
+    assert.equal(Object.hasOwn(normalizePoolRouting({}), deadDefault), false)
+  }
 
   pool.reloadConfig({ fallback_wait_timeout_ms: null, strategy: 'fill' })
   assert.equal(Object.hasOwn(pool.config, 'sticky_wait_timeout_ms'), false)
@@ -191,7 +224,7 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(norm.max_subagents_per_session, 2)
 })
 
-test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel, and familyLimitsOf', () => {
+test('formatPoolSelectionSummary, quotaGuardLevel, and familyLimitsOf', () => {
   assert.equal(formatPoolSelectionSummary({}), '')
   assert.equal(
     formatPoolSelectionSummary({
@@ -204,27 +237,6 @@ test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel
   assert.equal(
     formatPoolSelectionSummary({ reason: 'no_eligible_accounts', eligible: 0 }),
     'no_eligible_accounts eligible=0',
-  )
-
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-2', familyFirst: false }), [
-    { vmId: 'vm-1', reason: 'device-affinity' },
-    { vmId: 'vm-2', reason: 'family-affinity' },
-  ])
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-1', familyFirst: true }), [
-    { vmId: 'vm-1', reason: 'family-affinity' },
-  ])
-
-  const filtered = filterByHostMemory(
-    [
-      { vmId: 'vm-ok', hostPressure: 'ok' },
-      { vmId: 'vm-warn', hostPressure: 'warning' },
-      { vmId: 'vm-crit', hostPressure: 'critical' },
-    ],
-    'vm-crit',
-  )
-  assert.deepEqual(
-    filtered.map((c) => c.vmId),
-    ['vm-ok', 'vm-crit'],
   )
 
   assert.throws(
@@ -272,7 +284,6 @@ test('FailoverRunner helper exports remain intact and legacy sessionTails is per
 
   assert.equal(typeof vmTimeoutTracker.recordTimeout, 'function')
   assert.equal(typeof opaque429Tracker.record, 'function')
-  assert.equal(typeof sessionCircuitDedupe.clear, 'function')
 })
 
 // ---------------------------------------------------------------------------
@@ -340,6 +351,7 @@ test('PoolScheduler.selectAndReserve, peekAccount, weight tier priority, exclude
   assert.equal(first.ok, true)
   assert.equal(first.vmId, 'vm-high')
   assert.equal(first.accountId, 'acc-high')
+  assert.equal(first.kernelLease, undefined, 'legacy Node kernelLease field is removed in M3')
   assert.ok(first.leaseId)
   assert.equal(pool.snapshot().inflight['acc-high'], 1)
   first.release()
@@ -554,4 +566,204 @@ test('FailoverRunner enforces admin-only pinVmId and PoolScheduler quota restric
   assert.equal(scoped.vmId, 'vm-2')
   scoped.release()
   activePoolsRepo = null
+})
+
+test('PoolScheduler.markSuccess skips clearVmAuthCooldown on clean VMs and clears active auth cooldown once', (t) => {
+  const root = makeProject([
+    { id: 'vm-clean', accountId: 'acc-clean' },
+    {
+      id: 'vm-parked',
+      accountId: 'acc-parked',
+      claude: {
+        temp_unschedulable_until: Date.now() + 60_000,
+        temp_unschedulable_reason: 'authentication_failed_after_refresh',
+        oauth_401_generation: 7,
+      },
+    },
+  ])
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const repo = new MemoryRuntimeRepo()
+  const pool = new PoolScheduler({ projectRoot: root, runtimeRepo: repo })
+
+  // 1. Clean VM: markSuccess must NOT rewrite vms/vm-clean.json (0 fs write / 0 vmWriteHook)
+  const cleanPath = path.join(root, 'vms', 'vm-clean.json')
+  const cleanBefore = fs.readFileSync(cleanPath, 'utf8')
+  const cleanVm = JSON.parse(cleanBefore)
+  const hookedPaths = []
+  setVmWriteHook((fp) => hookedPaths.push(fp))
+  t.after(() => setVmWriteHook(null))
+
+  pool.markSuccess({ accountId: 'acc-clean', vmId: 'vm-clean', vm: cleanVm })
+  assert.equal(hookedPaths.length, 0, 'clean VM markSuccess must not rewrite vms/*.json')
+  assert.equal(fs.readFileSync(cleanPath, 'utf8'), cleanBefore)
+
+  // 2. Parked VM with active auth cooldown: first markSuccess clears it once, second is a no-op
+  const parkedPath = path.join(root, 'vms', 'vm-parked.json')
+  const parkedVm = JSON.parse(fs.readFileSync(parkedPath, 'utf8'))
+  pool.markSuccess({ accountId: 'acc-parked', vmId: 'vm-parked', vm: parkedVm })
+  assert.equal(hookedPaths.length, 1, 'VM with active auth cooldown must clear vms/*.json once')
+  const afterClear = JSON.parse(fs.readFileSync(parkedPath, 'utf8'))
+  assert.equal(afterClear.claude.temp_unschedulable_until, undefined)
+  assert.equal(afterClear.claude.temp_unschedulable_reason, undefined)
+  assert.equal(afterClear.claude.oauth_401_generation, undefined)
+
+  // Second markSuccess on the now-clean VM must not rewrite disk again
+  pool.markSuccess({ accountId: 'acc-parked', vmId: 'vm-parked', vm: parkedVm })
+  assert.equal(hookedPaths.length, 1, 'subsequent markSuccess after clear must be a no-op')
+})
+
+test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and avoids 200-VM fs.watch storms', async (t) => {
+  const root = makeProject([
+    { id: 'vm-01', accountId: 'acc-01' },
+    { id: 'vm-02', accountId: 'acc-02' },
+    { id: 'vm-03', accountId: 'acc-03' },
+  ])
+  const pgQueries = []
+  const mockPgPool = {
+    async query(sql, params) {
+      const text = String(sql)
+      pgQueries.push({ sql: text, params })
+      if (/SELECT id, file_mtime_ms FROM vms/i.test(text)) {
+        return { rows: [] }
+      }
+      return { rows: [], rowCount: 1 }
+    },
+  }
+  resetVmDbSyncState()
+  setVmDbSyncPgPool(mockPgPool)
+  setVmWriteHook((fp) => {
+    syncVmFile(fp)
+  })
+  t.after(async () => {
+    stopVmWatch()
+    setVmWriteHook(null)
+    await flushVmDbSyncAsync().catch(() => {})
+    setVmDbSyncPgPool(null)
+    resetVmDbSyncState()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1. Write-through on a single VM upserts ONLY that single vmId asynchronously via pgPool UNNEST
+  const vm1Path = path.join(root, 'vms', 'vm-01.json')
+  const vm1 = JSON.parse(fs.readFileSync(vm1Path, 'utf8'))
+  vm1.name = 'vm-01-updated'
+  atomicWriteJson(vm1Path, vm1, { mode: 0o600 })
+  const res = await flushVmDbSyncAsync()
+  assert.equal(res.upserted, 1)
+  const upsertCall = pgQueries.find((q) => /INSERT INTO vms[\s\S]*UNNEST/i.test(q.sql))
+  assert.ok(upsertCall, 'PG vm-db-sync must use async UNNEST upsert')
+  assert.deepEqual(upsertCall.params[0], ['vm-01'], 'must only upsert the single changed vmId')
+  assert.deepEqual(upsertCall.params[1], ['vm-01-updated'])
+  assert.equal(
+    /access_token|refresh_token|session_key/i.test(upsertCall.sql),
+    false,
+    'dead token columns must not be written by PG UNNEST',
+  )
+  assert.equal(upsertCall.params.length, 21)
+  const storedJson = JSON.parse(upsertCall.params[15][0])
+  assert.equal(storedJson.claude.access_token, undefined, 'vm_json must strip credential secrets')
+  assert.equal(storedJson.claude.has_access, true)
+
+  // 2. fs.watch ignores temp files & only syncs externally edited VM (never all VMs)
+  pgQueries.length = 0
+  assert.equal(startVmWatch(root), true)
+  // Temp file write must be ignored without hitting PG
+  const tmpFile = path.join(root, 'vms', '.vm-02.json.tmp')
+  fs.writeFileSync(tmpFile, '{"id":"vm-02"}')
+  fs.rmSync(tmpFile, { force: true })
+  // External edit to vm-02.json (bypassing atomicWriteJson hook) with advancing mtime
+  await new Promise((r) => setTimeout(r, 25))
+  const vm2Path = path.join(root, 'vms', 'vm-02.json')
+  const vm2 = JSON.parse(fs.readFileSync(vm2Path, 'utf8'))
+  vm2.name = 'vm-02-external'
+  fs.writeFileSync(vm2Path, JSON.stringify(vm2))
+  // Wait past 500ms debounce window
+  await new Promise((r) => setTimeout(r, 700))
+  await flushVmDbSyncAsync()
+  const watchUpserts = pgQueries.filter((q) => /INSERT INTO vms[\s\S]*UNNEST/i.test(q.sql))
+  assert.equal(watchUpserts.length, 1, 'external edit should trigger a single async PG upsert')
+  assert.deepEqual(watchUpserts[0].params[0], ['vm-02'], 'fs.watch must sync ONLY changed vm-02, not vm-01 or vm-03')
+})
+
+test('validateQuotaRoutingPatch validates quota.daily_session_gate alongside exhaustion guard', () => {
+  validateQuotaRoutingPatch({
+    quota: {
+      daily_session_gate: {
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { default: 10, pro: 20, max_5x: 50, max_20x: 100, team: 80, enterprise: 0 },
+      },
+    },
+  })
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { reset_timezone: 'Bad/Zone' } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { tier_limits: { pro: -1 } } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { unknown: 1 } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+})
+
+test('shouldGateSchedulerLease gates new Claude leases (including subagent_follow_parent & short probes) and skips continuing/admin-diagnostic/codex', () => {
+  const baseReq = { session_id: 'sess-new-1' }
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+    explain: { affinity: { why } },
+  })
+
+  // New primary Claude session placements (normal, machine home, busy spill) are gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('tier_ranked')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('machine_home_hit')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_spill_busy')), true)
+
+  // Continuing sessions are NOT gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit')), false)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit_after_wait')), false)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('ephemeral_follow_session')),
+    false,
+  )
+
+  // M1 security: caller-supplied parent_session_id MUST NOT exempt new session_ids,
+  // even when Rust returned subagent_follow_parent or ephemeral_follow_session
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('subagent_follow_parent')),
+    true,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
+
+  // M2 security: arbitrary short prompts (`is_ephemeral_probe`) ARE gated; genuine admin diagnostics are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_admin_diagnostic: true, pin_node_key: 'claude_vm:vm-01' },
+      claudeRes('tier_ranked'),
+    ),
+    false,
+  )
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), false)
+
+  // Missing session_id or non-claude_vm node types (Codex / API endpoint) are NOT gated
+  assert.equal(shouldGateSchedulerLease({ session_id: '' }, claudeRes('tier_ranked')), false)
+  assert.equal(shouldGateSchedulerLease({}, claudeRes('tier_ranked')), false)
+  assert.equal(
+    shouldGateSchedulerLease(baseReq, {
+      selected_node: { node_type: 'codex_vm', node_id: 'vm-codex' },
+      explain: { affinity: { why: 'tier_ranked' } },
+    }),
+    false,
+  )
 })

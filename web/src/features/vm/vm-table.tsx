@@ -25,6 +25,7 @@ function statusRank(vm: Vm): number {
     {
       pool: 0,
       host_verified: 0.25,
+      quota_exhausted: 1.25,
       pending: 0.5,
       restricted: 1,
       host_failed: 1.5,
@@ -49,21 +50,6 @@ function deadCmp(a: Vm, b: Vm): number {
   return String(a.name || a.id || '')
     .toLowerCase()
     .localeCompare(String(b.name || b.id || '').toLowerCase())
-}
-
-/**
- * 按状态优先级排序，同级内按名称（无效凭证组例外，见 `deadCmp`）。
- * 默认顺序让运维先看到还能用的槽位，坏的沉到底部。
- */
-export function sortVmsByStatus(vms: Vm[]): Vm[] {
-  return vms.slice().sort((a, b) => {
-    const d = statusRank(a) - statusRank(b)
-    if (d) return d
-    if (vmCredDead(a) && vmCredDead(b)) return deadCmp(a, b)
-    return String(a.name || a.id || '')
-      .toLowerCase()
-      .localeCompare(String(b.name || b.id || '').toLowerCase())
-  })
 }
 
 export function sortVms(
@@ -194,6 +180,10 @@ export function filterVms(
       vm.zone,
       vm.kernel,
       vm.proxy_id,
+      vm.supplier_id,
+      vm.supplier_name,
+      vm.supplier?.supplier_email,
+      vm.supplier?.supplier_tier,
       claudeTier(vm).label,
       vm.gemini ? 'Gemini Google craganti' : platformLabel(vm),
       credTypeLabel(credTypeOf(vm)),

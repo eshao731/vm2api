@@ -39,25 +39,47 @@ import {
   vmOwnerId,
 } from '../admin/resource-owner.mjs'
 import { HOST_PRESSURE_CRITICAL, hostMemoryLevelForVm } from '../cluster/host-memory-pressure.mjs'
-import { getDb, isDbOpen, withTransaction } from '../db/database.mjs'
+import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
+import { SchedulerSnapshotCache } from '../cache/scheduler-cache.mjs'
+import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
+import { listAllSnapshotsAsync, listAllVmsAsync } from '../db/repos/account-runtime-repo.mjs'
+import { CodexRuntimeRepo, listAllCodexRuntimeAsync } from '../db/repos/codex-runtime-repo.mjs'
 import {
   SchedulerPoolsRepo,
   defaultSystemPromptModeForProvider,
+  deleteStickyBindingsPgAsync,
+  listActiveNodePenaltiesPgAsync,
+  listLiveStickyBindingsPgAsync,
+  listSchedulerPoolsPgAsync,
   normalizeProviderScope,
 } from '../db/repos/scheduler-pools-repo.mjs'
+import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
-import { resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
-import { OFFICIAL_303_PRESET, normalizePersonaPreset } from '../identity/persona-template.mjs'
+import {
+  indexAccountModelCatalog,
+  resolveGeminiModelAlias,
+  resolveUpstreamModel,
+  stripAntigravityPrefix,
+} from '../gemini/model-catalog.mjs'
+import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
+import {
+  getGeminiPolicyAliasMap,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from '../protocol/gemini-model-policy.mjs'
+import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
+import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
-import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
+import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
+import { resolveAccountSessionKey, shouldGateSchedulerLease } from '../pool/daily-session-gate.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
+import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { fableRequiresMaxEnabled, modelMatchesAllowlist, slotAllowsModel } from '../pool/slot-model-gate.mjs'
 import { isConcurrencyPinned } from '../pool/tier-limits.mjs'
-import { normalizeCragPersonaPreset } from '../protocol/crag-print-prompt.mjs'
-import { resolveGlobalZeroInject } from '../protocol/pool-prompt-policy.mjs'
 import { peekRustHealth } from '../transport/kernel-router.mjs'
 import {
   DEFAULT_DRAIN_INTERVAL_MS,
@@ -81,7 +103,7 @@ import {
   quotaGuardConfigOf,
   quotaGuardLevel,
 } from '../pool/pool-scheduler.mjs'
-import { claudeNodeGate, claudeModelWaitGate } from './node-gates.mjs'
+import { claudeLargeColdQuotaGate, claudeModelWaitGate, claudeNodeGate, claudeQuotaGate } from './node-gates.mjs'
 
 export { SchedulerApiError, SchedulerUnavailableError }
 
@@ -95,8 +117,96 @@ export const VIRTUAL_POOL_IDS = Object.freeze({
   all: '__virtual_all__',
 })
 
+const RESET_WATERMARKS_SETTING_KEY = 'scheduler_sticky_reset_watermarks'
+const RESET_WATERMARKS_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const RESET_WATERMARKS_MAX_ENTRIES = 4096
+
+function normalizeWatermarkList(raw, now = Date.now()) {
+  const list = Array.isArray(raw) ? raw : []
+  const out = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const scope_key = String(item.scope_key || '').trim()
+    const reset_generation = Number(item.reset_generation) || 0
+    const updated_at_ms = Number(item.updated_at_ms) || now
+    if (!scope_key || reset_generation <= 0) continue
+    if (now - updated_at_ms > RESET_WATERMARKS_TTL_MS) continue
+    out.push({ scope_key, reset_generation, updated_at_ms })
+  }
+  return out
+}
+
+function mergeResetWatermarks(existing, incoming, now = Date.now()) {
+  const byKey = new Map()
+  for (const item of [...normalizeWatermarkList(existing, now), ...normalizeWatermarkList(incoming, now)]) {
+    const prev = byKey.get(item.scope_key)
+    if (!prev) {
+      byKey.set(item.scope_key, item)
+    } else {
+      byKey.set(item.scope_key, {
+        scope_key: item.scope_key,
+        reset_generation: Math.max(prev.reset_generation, item.reset_generation),
+        updated_at_ms: Math.max(prev.updated_at_ms, item.updated_at_ms),
+      })
+    }
+  }
+  const merged = [...byKey.values()]
+  merged.sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+  return merged.slice(0, RESET_WATERMARKS_MAX_ENTRIES)
+}
+
+function loadResetWatermarksSqlite(db, now = Date.now()) {
+  if (!db) return []
+  try {
+    const raw = new SettingsRepo(db).get(RESET_WATERMARKS_SETTING_KEY, [])
+    return mergeResetWatermarks([], raw, now)
+  } catch {
+    return []
+  }
+}
+
+function saveResetWatermarksSqlite(db, incoming, now = Date.now()) {
+  if (!db || !Array.isArray(incoming) || incoming.length === 0) return []
+  const repo = new SettingsRepo(db)
+  const existing = repo.get(RESET_WATERMARKS_SETTING_KEY, [])
+  const merged = mergeResetWatermarks(existing, incoming, now)
+  repo.set(RESET_WATERMARKS_SETTING_KEY, merged)
+  return merged
+}
+
+async function loadResetWatermarksPgAsync(executor, now = Date.now()) {
+  if (!executor || typeof executor.query !== 'function') return []
+  try {
+    const res = await executor.query('SELECT value FROM settings WHERE key = $1', [RESET_WATERMARKS_SETTING_KEY])
+    const raw = res?.rows?.[0]?.value
+    if (raw == null) return []
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return mergeResetWatermarks([], parsed, now)
+  } catch {
+    return []
+  }
+}
+
+async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) {
+  if (!executor || typeof executor.query !== 'function' || !Array.isArray(incoming) || incoming.length === 0) return []
+  const existing = await loadResetWatermarksPgAsync(executor, now)
+  const merged = mergeResetWatermarks(existing, incoming, now)
+  await executor.query(
+    `INSERT INTO settings (key, value, updated_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+    [RESET_WATERMARKS_SETTING_KEY, JSON.stringify(merged), new Date(now).toISOString()],
+  )
+  return merged
+}
+
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
+const DEFAULT_AUX_CACHE_TTL_MS = 10_000
+const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
+const AUX_CACHE_PREFIX = 'sched:aux:'
+const AUX_ENDPOINTS_KEY = `${AUX_CACHE_PREFIX}api_endpoints`
+const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
 
 const VIRTUAL_POOL_SET = new Set(Object.values(VIRTUAL_POOL_IDS))
 
@@ -235,7 +345,15 @@ export function classifyErrorClass({
   if (/jev_block|jev_intercept|intercept_block/.test(sig)) return 'jev_blocked'
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
-  if (st === 529 || /overload/.test(sig)) return 'overloaded529'
+  if (
+    st === 529 ||
+    (/overload/.test(sig) &&
+      !/continuation_storage_error|tool_grant_storage_error|tool_grant_wal_error|storage_unavailable|runtime_queue_full|runtime_queue_timeout|slot_busy|worker_process_exit/.test(
+        sig,
+      ))
+  ) {
+    return 'overloaded529'
+  }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
@@ -323,8 +441,18 @@ function normalizeQuotaPercentField(val) {
   return Math.max(0, Math.min(100, Math.round(n * 10) / 10))
 }
 
-function extractQuotaPctsForVm(vm, acct) {
+function extractQuotaPctsForVm(vm, acct, now) {
   const unified = acct?.unified || vm?.unified || null
+  if (!isCodexVm(vm)) {
+    // Flat /usage observations can outlive their windows. Claude admission
+    // follows effective passive windows, as AccountQuota does. Send explicit
+    // zero for missing/elapsed readings so Rust cannot retain an old percentage.
+    const listed = listQuotaFromHeaders(unified || {}, { now })
+    return {
+      u5: normalizeQuotaRatioToPct(listed.utilization_5h) ?? 0,
+      u7: normalizeQuotaRatioToPct(listed.utilization_7d) ?? 0,
+    }
+  }
   let u5 = normalizeQuotaRatioToPct(unified?.['5h']?.utilization)
   let u7 = normalizeQuotaRatioToPct(unified?.['7d']?.utilization)
   if (u5 == null) u5 = normalizeQuotaRatioToPct(vm?.utilization_5h)
@@ -344,21 +472,13 @@ function extractQuotaPctsForVm(vm, acct) {
   return { u5, u7 }
 }
 
-function parseTempUnschedulableUntilMs(vm) {
-  const raw = vm?.temp_unschedulable_until ?? vm?.claude?.temp_unschedulable_until
-  if (raw == null || raw === '') return null
-  const asNum = Number(raw)
-  if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum)
-  const parsed = Date.parse(String(raw))
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
-}
-
 function tempUnschedulableState(vm, now = Date.now()) {
-  const untilMs = parseTempUnschedulableUntilMs(vm)
-  const reasonRaw = vm?.temp_unschedulable_reason ?? vm?.claude?.temp_unschedulable_reason ?? null
-  const reason = reasonRaw != null && String(reasonRaw).trim() ? String(reasonRaw).trim() : null
-  const active = untilMs != null && untilMs > now
-  return { active, untilMs: active ? untilMs : null, reason }
+  const park = readVmTempPark(vm, { now })
+  return {
+    active: park.active,
+    untilMs: park.active ? park.until : null,
+    reason: park.reason,
+  }
 }
 
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */
@@ -407,63 +527,67 @@ function findAccountForVm(vm, lookup) {
   return lookup.byVmId.get(String(vm.id)) || null
 }
 
-function normalizeGlobalOfficialPreset(rawValue) {
-  const raw = String(rawValue ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw) return null
-  if (raw === OFFICIAL_303_PRESET || raw === 'official-303' || raw === '303') return 'official_full'
-  const normalized = normalizePersonaPreset(raw)
-  if (normalized === 'official') return 'official'
-  return 'official_full'
+const GLOBAL_PASSTHROUGH_MODES = new Set(['none', 'off', 'passthrough'])
+
+function globalPromptPolicyFromPreset(preset) {
+  if (preset === 'zero') {
+    return {
+      mode: 'zero_inject',
+      preset: 'zero',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  if (preset === 'custom') {
+    return {
+      mode: 'custom',
+      preset: 'custom',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  return {
+    mode: 'official',
+    preset: preset === 'official' ? 'official' : 'official_full',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  }
 }
 
 export function resolveGlobalPromptPolicy(routingConfig = {}) {
-  const compat = routingConfig?.compatibility || {}
+  const compat = canonicalPersonaCompat(routingConfig?.compatibility || {}) || {}
   const rawPersonaPreset = String(compat.persona_preset ?? '')
     .trim()
     .toLowerCase()
   const rawCragPreset = String(compat.crag_persona_preset ?? '')
     .trim()
     .toLowerCase()
-  const inject = String(compat.persona_inject || '')
+  const inject = String(compat.persona_inject ?? '')
     .trim()
     .toLowerCase()
 
-  if (resolveGlobalZeroInject(routingConfig)) {
-    return {
-      mode: 'zero_inject',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  if (
-    inject === 'none' ||
-    inject === 'off' ||
-    inject === 'passthrough' ||
-    rawPersonaPreset === 'none' ||
-    rawPersonaPreset === 'off' ||
-    rawPersonaPreset === 'passthrough'
-  ) {
-    return {
-      mode: 'passthrough',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  const preset =
-    normalizeGlobalOfficialPreset(rawPersonaPreset) ??
-    normalizeGlobalOfficialPreset(inject) ??
-    (rawCragPreset ? normalizeGlobalOfficialPreset(rawCragPreset) : null) ??
-    'official_full'
-  return {
-    mode: 'official',
-    preset,
+  const passthroughPolicy = () => ({
+    mode: 'passthrough',
+    preset: '',
     text: '',
     client_system_policy: 'prepend_pool',
+  })
+
+  if (rawPersonaPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawPersonaPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawPersonaPreset, 'official_full'))
   }
+  if (inject) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(inject)) return passthroughPolicy()
+    const direct = normalizeUnifiedPreset(inject, null)
+    const preset = direct ?? normalizeUnifiedPreset(personaPresetFromLegacyMode(inject), 'official_full')
+    return globalPromptPolicyFromPreset(preset)
+  }
+  if (rawCragPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawCragPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawCragPreset, 'official_full'))
+  }
+  return globalPromptPolicyFromPreset('official_full')
 }
 
 function normalizeEndpointProvider(ep) {
@@ -484,19 +608,6 @@ function normalizeEndpointProtocol(ep) {
   if (proto === 'gemini') return 'google'
   if (proto === 'anthropic' || proto === 'openai' || proto === 'google') return proto
   return proto || 'anthropic'
-}
-
-function endpointHasReadyKey(ep, now = Date.now()) {
-  const entries = Array.isArray(ep?.api_key_entries) ? ep.api_key_entries : null
-  if (!entries) return true
-  if (entries.length === 0) return Boolean(ep?.api_key)
-  return entries.some((k) => {
-    if (!k || k.disabled) return false
-    if (ep.disable_cooling) return true
-    if (!k.cooldown_until) return true
-    const until = Date.parse(k.cooldown_until)
-    return !Number.isFinite(until) || until <= now
-  })
 }
 
 function endpointServesModelLocal(ep, model) {
@@ -537,7 +648,7 @@ function endpointServesModelLocal(ep, model) {
   return models.length === 0
 }
 
-function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false } = {}) {
+function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false, requestedEffort = null } = {}) {
   const rawModels = Array.isArray(env?.models)
     ? env.models.map((x) => (typeof x === 'string' ? x : String(x?.id ?? x?.name ?? ''))).filter(Boolean)
     : []
@@ -546,7 +657,17 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
     .trim()
     .replace(/^models\//i, '')
   if (!cleaned) return true
-  if (resolveUpstreamModel(cleaned, rawModels, { allowUnprefixedNonGemini: allowUnprefixedGemini3p })) {
+  if (
+    resolveUpstreamModel(cleaned, rawModels, {
+      allowUnprefixedNonGemini: allowUnprefixedGemini3p,
+      catalogIndex: indexAccountModelCatalog(env.account),
+      requestedEffort,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(cleaned, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
+    })
+  ) {
     return true
   }
   const wantLower = cleaned.toLowerCase()
@@ -788,11 +909,9 @@ const JS_GATE = Symbol('jsGate')
  * 429 `fable_requires_max`. A cooldown still names the cause first, as
  * 238's `emptyPoolFailure` did.
  */
-function fableRequiresMaxFromExhausted(explain, gate) {
-  const denied = gate?.denied?.fable_requires_max
+function gateReasonFromExhausted(explain, gate, reasonKey) {
+  const denied = gate?.denied?.[reasonKey]
   if (!denied || denied.size === 0) return false
-  // A Max slot that only waits (model cooldown, Fable window) is not "no Max":
-  // 238 queued on it instead of answering fable_requires_max.
   if (gate.waited === true) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
   if (!excluded) return gate.matchedNone === true
@@ -802,11 +921,29 @@ function fableRequiresMaxFromExhausted(explain, gate) {
   )
 }
 
+function fableRequiresMaxFromExhausted(explain, gate) {
+  return gateReasonFromExhausted(explain, gate, 'fable_requires_max')
+}
+
 function fableRequiresMaxError(explain) {
   return new SchedulerApiError({
     status: 429,
     code: 'fable_requires_max',
     message: 'Fable requires an available Max account',
+    ...(explain !== undefined ? { explain } : {}),
+  })
+}
+
+function quotaGuardTooLargeFromExhausted(explain, gate) {
+  return gateReasonFromExhausted(explain, gate, 'quota_guard_request_too_large')
+}
+
+function quotaGuardTooLargeError(explain) {
+  return new SchedulerApiError({
+    status: 429,
+    code: 'quota_guard_request_too_large',
+    message:
+      '临近额度闸线，本请求预估未命中缓存过大。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on this account; shorten the context, wait for the window to reset, or switch to another model.',
     ...(explain !== undefined ? { explain } : {}),
   })
 }
@@ -824,6 +961,250 @@ function collectFallbackChainPoolIds(startPoolId, poolsById, maxDepth = 4) {
   return out
 }
 
+function buildAccountLookupFromSnapshot(byAccountId) {
+  const byId = new Map()
+  const byVmId = new Map()
+  if (!(byAccountId instanceof Map)) return { byId, byVmId }
+  for (const [key, entry] of byAccountId) {
+    const acc = entry?.account
+    if (!acc) continue
+    const id = String(acc.account_id || acc.id || key || '').trim()
+    if (id) byId.set(id, acc)
+    const vmId = String(acc.vm_id || entry?.state?.vm_id || '').trim()
+    if (vmId && !byVmId.has(vmId)) byVmId.set(vmId, acc)
+  }
+  return { byId, byVmId }
+}
+
+async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
+  const rawStickyUpserts = Array.isArray(batch?.sticky_upserts) ? batch.sticky_upserts : []
+  const rawStickyDeletes = Array.isArray(batch?.sticky_deletes) ? batch.sticky_deletes : []
+  const rawPenaltyUpserts = Array.isArray(batch?.penalty_upserts) ? batch.penalty_upserts : []
+  const rawPenaltyDeletes = Array.isArray(batch?.penalty_deletes) ? batch.penalty_deletes : []
+  const rawResetWatermarks = Array.isArray(batch?.sticky_reset_watermarks) ? batch.sticky_reset_watermarks : []
+  if (
+    !rawStickyUpserts.length &&
+    !rawStickyDeletes.length &&
+    !rawPenaltyUpserts.length &&
+    !rawPenaltyDeletes.length &&
+    !rawResetWatermarks.length
+  ) {
+    return
+  }
+
+  // Deduplicate by primary key (last-write-wins) so PostgreSQL UNNEST + ON CONFLICT
+  // never hits SQLSTATE 21000 ("cannot affect row a second time").
+  const stickyUpsertMap = new Map()
+  for (const s of rawStickyUpserts) {
+    const k = `${s.scope_kind}\0${s.pool_id}\0${s.model_family}\0${s.identity_id}`
+    stickyUpsertMap.set(k, s)
+  }
+  const stickyUpserts = [...stickyUpsertMap.values()]
+
+  const penaltyUpsertMap = new Map()
+  for (const p of rawPenaltyUpserts) {
+    const scope = p.model_scope || '*'
+    const k = `${p.node_type}\0${p.node_id}\0${scope}`
+    penaltyUpsertMap.set(k, { ...p, model_scope: scope })
+  }
+  const penaltyUpserts = [...penaltyUpsertMap.values()]
+
+  const penaltyDeletes = []
+  for (const d of rawPenaltyDeletes) {
+    const parsed = parseNodeKey(d.node_key)
+    if (!parsed) continue
+    penaltyDeletes.push({
+      node_type: parsed.node_type,
+      node_id: parsed.node_id,
+      model_scope: d.model_scope || '*',
+    })
+  }
+
+  const runStatements = async (executor) => {
+    if (stickyUpserts.length) {
+      const scopeKinds = []
+      const poolIds = []
+      const modelFamilies = []
+      const identityIds = []
+      const nodeTypes = []
+      const nodeIds = []
+      const machineIds = []
+      const stoodIns = []
+      const boundAtMs = []
+      const lastSeenMs = []
+      const expiresAtMs = []
+      const hits = []
+      const generations = []
+      const now = Date.now()
+      for (const s of stickyUpserts) {
+        scopeKinds.push(String(s.scope_kind))
+        poolIds.push(String(s.pool_id))
+        modelFamilies.push(String(s.model_family))
+        identityIds.push(String(s.identity_id))
+        nodeTypes.push(String(s.node_type))
+        nodeIds.push(String(s.node_id))
+        machineIds.push(s.machine_id == null ? null : String(s.machine_id))
+        stoodIns.push(s.stood_in ? 1 : 0)
+        boundAtMs.push(Number(s.bound_at_ms) || now)
+        lastSeenMs.push(Number(s.last_seen_ms) || now)
+        expiresAtMs.push(Number(s.expires_at_ms) || now)
+        hits.push(Number(s.hits) || 0)
+        generations.push(Number(s.generation) || 1)
+      }
+      await executor.query(
+        `INSERT INTO scheduler_sticky_bindings (
+           scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
+           stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+         )
+         SELECT * FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+           $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
+         )
+         ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
+           node_type = EXCLUDED.node_type,
+           node_id = EXCLUDED.node_id,
+           machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
+           stood_in = EXCLUDED.stood_in,
+           bound_at_ms = EXCLUDED.bound_at_ms,
+           last_seen_ms = EXCLUDED.last_seen_ms,
+           expires_at_ms = EXCLUDED.expires_at_ms,
+           hits = EXCLUDED.hits,
+           generation = EXCLUDED.generation`,
+        [
+          scopeKinds,
+          poolIds,
+          modelFamilies,
+          identityIds,
+          nodeTypes,
+          nodeIds,
+          machineIds,
+          stoodIns,
+          boundAtMs,
+          lastSeenMs,
+          expiresAtMs,
+          hits,
+          generations,
+        ],
+      )
+    }
+
+    if (rawStickyDeletes.length) {
+      await executor.query(
+        `DELETE FROM scheduler_sticky_bindings AS t
+         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+           AS d(scope_kind, pool_id, model_family, identity_id)
+         WHERE t.scope_kind = d.scope_kind
+           AND t.pool_id = d.pool_id
+           AND t.model_family = d.model_family
+           AND t.identity_id = d.identity_id`,
+        [
+          rawStickyDeletes.map((d) => String(d.scope_kind)),
+          rawStickyDeletes.map((d) => String(d.pool_id)),
+          rawStickyDeletes.map((d) => String(d.model_family)),
+          rawStickyDeletes.map((d) => String(d.identity_id)),
+        ],
+      )
+    }
+
+    if (penaltyUpserts.length) {
+      const now = Date.now()
+      const nowIso = new Date(now).toISOString()
+      await executor.query(
+        `INSERT INTO scheduler_node_penalties (
+           node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+         )
+         SELECT * FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[]
+         )
+         ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET
+           reason = EXCLUDED.reason,
+           cooldown_until_ms = EXCLUDED.cooldown_until_ms,
+           ladder_step = EXCLUDED.ladder_step,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          penaltyUpserts.map((p) => String(p.node_type)),
+          penaltyUpserts.map((p) => String(p.node_id)),
+          penaltyUpserts.map((p) => String(p.model_scope || '*')),
+          penaltyUpserts.map((p) => String(p.reason || 'cooldown')),
+          penaltyUpserts.map((p) => (p.permanent ? permanentThresholdMs : Number(p.cooldown_until_ms) || now)),
+          penaltyUpserts.map((p) => Number(p.ladder_step) || 0),
+          penaltyUpserts.map((p) => (p.updated_at_ms ? new Date(Number(p.updated_at_ms)).toISOString() : nowIso)),
+        ],
+      )
+    }
+
+    if (penaltyDeletes.length) {
+      await executor.query(
+        `DELETE FROM scheduler_node_penalties AS t
+         USING UNNEST($1::text[], $2::text[], $3::text[])
+           AS d(node_type, node_id, model_scope)
+         WHERE t.node_type = d.node_type
+           AND t.node_id = d.node_id
+           AND t.model_scope = d.model_scope`,
+        [
+          penaltyDeletes.map((d) => d.node_type),
+          penaltyDeletes.map((d) => d.node_id),
+          penaltyDeletes.map((d) => d.model_scope),
+        ],
+      )
+    }
+
+    if (rawResetWatermarks.length) {
+      await saveResetWatermarksPgAsync(executor, rawResetWatermarks)
+    }
+  }
+
+  if (typeof pgPool.connect === 'function') {
+    const client = await pgPool.connect()
+    try {
+      await client.query('BEGIN')
+      await runStatements(client)
+      await client.query('COMMIT')
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {}
+      throw err
+    } finally {
+      client.release?.()
+    }
+  } else {
+    await runStatements(pgPool)
+  }
+}
+
+/**
+ * Aggregate Gemini remaining quota across `quotas` and `quota_groups.windows`
+ * as used utilization percentage (0..100). Returns null when no active window has data.
+ */
+function geminiAggregateQuotaPct(account, now = Date.now()) {
+  if (!account || typeof account !== 'object') return null
+  let minRemaining = null
+  const consider = (frac, resetAt) => {
+    if (typeof frac !== 'number' || !Number.isFinite(frac) || frac < 0 || frac > 1) return
+    if (typeof resetAt === 'string' && resetAt) {
+      const ms = Date.parse(resetAt)
+      if (Number.isFinite(ms) && ms <= now) return
+    }
+    minRemaining = minRemaining === null ? frac : Math.min(minRemaining, frac)
+  }
+  for (const q of Array.isArray(account.quotas) ? account.quotas : []) {
+    if (q) consider(q.remaining_fraction, q.reset_at)
+  }
+  for (const g of Array.isArray(account.quota_groups) ? account.quota_groups : []) {
+    for (const w of Array.isArray(g?.windows) ? g.windows : []) {
+      if (w) consider(w.remaining_fraction, w.reset_at)
+    }
+  }
+  if (typeof account.quota?.remaining_fraction === 'number') {
+    consider(account.quota.remaining_fraction, account.quota.reset_at)
+  }
+  if (minRemaining === null) return null
+  return Math.max(0, Math.min(100, Math.round((1 - minRemaining) * 100)))
+}
+
+const MAX_GEMINI_QUOTA_SWITCHES = 8
+
 export class SchedulerRuntime {
   #cfg
   #client
@@ -835,6 +1216,8 @@ export class SchedulerRuntime {
   #apiKeyStore
   #apiEndpointStore
   #accountQuota
+  #codexRuntimeStore
+  #dailySessionGate
   #poolScheduler
   #geminiScheduler
   #geminiSlotPrefs
@@ -847,21 +1230,55 @@ export class SchedulerRuntime {
   #telemetryIntervalMs
   #drainIntervalMs
   #onError
+  #pgPool
+  #schedulerCache
+  #localSnapshotCache
+  #auxCacheTtlMs
+  #auxCacheExplicit
 
   #configVersion = 0
   #lastSnapshot = null
   #poolsById = new Map()
   #nodesByKey = new Map()
   #inventoryByKey = new Map()
+  #hasClaudeNodes = false
+  #hasCodexNodes = false
+  #lastRuntimeRepo = null
   #telemetryTimer = null
   #syncInFlight = null
   #syncPending = false
   #penaltyRepo = null
   #penaltyRepoDb = null
+  #activePenaltiesCache = null
+  #activePenaltiesInflight = null
+  #activePenaltiesObserved = false
+  #liveStickyBindings = new Map()
   #started = false
+  #apiEndpointsCache = null
+  #geminiOwnerMapCache = null
+  #geminiEnvsCache = null
+  #liveSnapshotCache = null
+  #liveSnapshotInflight = null
+  #apiEndpointsInflight = null
+  #geminiOwnersInflight = null
+  #unsubAuxInvalidate = null
+  #unsubLocalClearer = null
+  #dailySessionLeases = new Map()
+  #dailySessionHeartbeatTimer = null
+  #stickyCleanupHooks = new Set()
+  #resetSlotKernel = null
 
   constructor(options = {}) {
     this.#cfg = options.cfg || {}
+    this.#pgPool = options.pgPool || null
+    this.#schedulerCache = options.schedulerCache || null
+    this.#auxCacheExplicit = options.auxCacheTtlMs !== undefined
+    this.#auxCacheTtlMs =
+      options.auxCacheTtlMs !== undefined ? Math.max(0, Number(options.auxCacheTtlMs) || 0) : DEFAULT_AUX_CACHE_TTL_MS
+    this.#localSnapshotCache = new SchedulerSnapshotCache(null, {
+      freshTtlMs: options.snapshotFreshTtlMs ?? 2_000,
+      staleTtlMs: options.snapshotStaleTtlMs ?? 10_000,
+    })
     this.#getDb =
       typeof options.getDb === 'function' ? options.getDb : () => (isDbOpen() ? getDb() : options.apiKeyStore?.db)
     this.#getVms =
@@ -881,6 +1298,8 @@ export class SchedulerRuntime {
     this.#apiKeyStore = options.apiKeyStore || null
     this.#apiEndpointStore = options.apiEndpointStore || null
     this.#accountQuota = options.accountQuota || null
+    this.#codexRuntimeStore = options.codexRuntimeStore || null
+    this.#dailySessionGate = options.dailySessionGate || null
     this.#poolScheduler = options.poolScheduler || null
     this.#geminiScheduler = options.geminiScheduler || null
     this.#geminiSlotPrefs = options.geminiSlotPrefs || null
@@ -889,6 +1308,10 @@ export class SchedulerRuntime {
     this.#geminiCragSubscription = options.geminiCragSubscription || null
     this.#proxyPool = options.proxyPool || null
     this.#hostMemoryPressure = options.hostMemoryPressure || null
+    this.#resetSlotKernel = typeof options.resetSlotKernel === 'function' ? options.resetSlotKernel : null
+    if (typeof options.onStickyDeleted === 'function') {
+      this.#stickyCleanupHooks.add(options.onStickyDeleted)
+    }
     this.#externalLoadProvider =
       typeof options.getExternalInFlight === 'function'
         ? options.getExternalInFlight
@@ -926,6 +1349,205 @@ export class SchedulerRuntime {
         },
       })
     }
+
+    try {
+      const cacheClient = getCacheRuntime()?.client
+      if (cacheClient?.onInvalidate) {
+        this.#unsubAuxInvalidate = cacheClient.onInvalidate((payload) => {
+          const prefixes = Array.isArray(payload?.prefixes) ? payload.prefixes : []
+          const keys = Array.isArray(payload?.keys) ? payload.keys : []
+          if (
+            prefixes.some(
+              (p) => p === AUX_CACHE_PREFIX || p === 'sched:' || p === 'entity:' || p.startsWith('dash:'),
+            ) ||
+            keys.some((k) => k === AUX_ENDPOINTS_KEY || k === AUX_GEMINI_OWNERS_KEY)
+          ) {
+            this.invalidateAuxiliaryCaches()
+          }
+        })
+      }
+      this.#unsubLocalClearer = registerLocalCacheClearer(() => this.invalidateAuxiliaryCaches())
+    } catch {}
+  }
+
+  /** Clear short-TTL L1 auxiliary caches (`api_endpoints`, `gemini_environment_owners`, `gemini_envs`). */
+  invalidateAuxiliaryCaches({ tables = null, broadcast = false } = {}) {
+    const set = Array.isArray(tables) && tables.length ? new Set(tables.map((t) => String(t).toLowerCase())) : null
+    if (!set || set.has('api_endpoints') || set.has('api_endpoint_keys') || set.has('api_endpoint_models')) {
+      this.#apiEndpointsCache = null
+      this.#apiEndpointsInflight = null
+    }
+    if (!set || set.has('gemini_environment_owners')) {
+      this.#geminiOwnerMapCache = null
+      this.#geminiOwnersInflight = null
+    }
+    if (!set || set.has('gemini_envs') || set.has('gemini_environment_owners')) {
+      this.#geminiEnvsCache = null
+    }
+    if (!set || set.has('scheduler_node_penalties')) {
+      this.#activePenaltiesCache = null
+      this.#activePenaltiesInflight = null
+    }
+    if (broadcast) {
+      try {
+        const client = getCacheRuntime()?.client
+        client?.invalidate?.({ prefixes: [AUX_CACHE_PREFIX], broadcast: true })?.catch?.(() => {})
+      } catch {}
+    }
+  }
+
+  invalidateGeminiEnvsCache() {
+    this.#geminiEnvsCache = null
+  }
+
+  invalidateLiveSnapshot() {
+    this.#liveSnapshotCache = null
+  }
+
+  peekLiveSnapshot({ maxAgeMs = Infinity, now = Date.now() } = {}) {
+    if (!this.#liveSnapshotCache) return null
+    if (Number.isFinite(maxAgeMs) && maxAgeMs >= 0 && now - this.#liveSnapshotCache.fetchedAt > maxAgeMs) {
+      return null
+    }
+    return this.#liveSnapshotCache.data || null
+  }
+
+  async fetchLiveSnapshot({ force = false, maxAgeMs = 500, timeoutMs } = {}) {
+    if (!this.#started || this.#client.stopped) return null
+    const now = Date.now()
+    if (!force && this.#liveSnapshotCache && now - this.#liveSnapshotCache.fetchedAt < maxAgeMs) {
+      return this.#liveSnapshotCache.data
+    }
+    if (!force && this.#liveSnapshotInflight) {
+      return this.#liveSnapshotInflight
+    }
+    const p = (async () => {
+      try {
+        const data = await this.#client.liveSnapshot({ timeoutMs })
+        if (data && typeof data === 'object') {
+          this.#liveSnapshotCache = { data, fetchedAt: Date.now() }
+          return data
+        }
+        return null
+      } catch {
+        return this.#liveSnapshotCache?.data || null
+      } finally {
+        if (this.#liveSnapshotInflight === p) this.#liveSnapshotInflight = null
+      }
+    })()
+    this.#liveSnapshotInflight = p
+    return p
+  }
+
+  liveNodeState(nodeKey, now = Date.now()) {
+    const key = String(nodeKey || '').trim()
+    if (!key) return null
+    const live = this.peekLiveSnapshot({ now })
+    const node = Array.isArray(live?.nodes) ? live.nodes.find((n) => n?.node_key === key) : null
+    if (node) {
+      const nodeUntil = Number(node.node_cooldown_until_ms) || 0
+      const cooldownLeftMs = Number(node.cooldown_left_ms) || (nodeUntil > now ? nodeUntil - now : 0)
+      const inCooldown = cooldownLeftMs > 0 || nodeUntil > now
+      return {
+        node_key: key,
+        schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        permanent_unschedulable: Boolean(node.permanent_unschedulable),
+        permanent_reason: node.permanent_reason || null,
+        unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
+        in_cooldown: inCooldown,
+        cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
+        cooldown_left_ms: Math.max(0, cooldownLeftMs),
+        cooldown_reason: node.node_cooldown_reason || null,
+        consecutive_failures: Number(node.consecutive_failures) || 0,
+        probe_in_flight: Boolean(node.probe_in_flight),
+        in_flight: Number(node.in_flight) || 0,
+        max_concurrency: Number(node.max_concurrency) || 0,
+        max_sessions: Number(node.max_sessions) || 0,
+        sessions: Array.isArray(node.sessions) ? node.sessions : [],
+        source: 'rust-live',
+      }
+    }
+    const penalties = this.#activePenaltiesCache?.rows
+    if (Array.isArray(penalties)) {
+      const parsed = parseNodeKey(key)
+      const row = penalties.find(
+        (p) =>
+          p.node_type === parsed?.node_type &&
+          p.node_id === parsed?.node_id &&
+          (p.model_scope === '*' || p.model_scope === '') &&
+          Number(p.cooldown_until_ms) > now,
+      )
+      if (row) {
+        const untilMs = Number(row.cooldown_until_ms) || 0
+        return {
+          node_key: key,
+          schedulable: true,
+          unschedulable_reason: null,
+          in_cooldown: true,
+          cooldown_until_ms: untilMs,
+          cooldown_left_ms: Math.max(0, untilMs - now),
+          cooldown_reason: row.cooldown_reason || null,
+          consecutive_failures: 0,
+          probe_in_flight: false,
+          in_flight: 0,
+          max_concurrency: 0,
+          max_sessions: 0,
+          sessions: [],
+          source: 'rust-penalty',
+        }
+      }
+    }
+    return null
+  }
+
+  #stickyMapKey(binding) {
+    return `${binding?.scope_kind || ''}\0${binding?.pool_id || ''}\0${binding?.model_family || ''}\0${binding?.identity_id || ''}`
+  }
+
+  #applyStickyCacheBatch(batch) {
+    for (const s of batch?.sticky_upserts || []) {
+      const nodeKey = s.node_key || formatNodeKey(s.node_type, s.node_id)
+      this.#liveStickyBindings.set(this.#stickyMapKey(s), {
+        ...s,
+        node_key: nodeKey,
+      })
+    }
+    for (const d of batch?.sticky_deletes || []) {
+      this.#liveStickyBindings.delete(this.#stickyMapKey(d))
+    }
+  }
+
+  #pruneStickyCache(filter = {}) {
+    const removedSessionIds = []
+    if (filter.allowAll || filter.all) {
+      for (const b of this.#liveStickyBindings.values()) {
+        if (b?.scope_kind === 'session' && b?.identity_id) removedSessionIds.push(b.identity_id)
+      }
+      this.#liveStickyBindings.clear()
+      return removedSessionIds
+    }
+    const nodeKey =
+      filter.node_key || (filter.node_type && filter.node_id ? formatNodeKey(filter.node_type, filter.node_id) : null)
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      if (filter.pool_id && b.pool_id !== String(filter.pool_id)) continue
+      if (filter.scope_kind && b.scope_kind !== String(filter.scope_kind)) continue
+      if (filter.model_family && b.model_family !== String(filter.model_family)) continue
+      if (filter.identity_id && String(b.identity_id || '') !== String(filter.identity_id)) continue
+      if (
+        filter.machine_id &&
+        !(
+          b.machine_id === String(filter.machine_id) ||
+          (b.scope_kind === 'machine' && b.identity_id === String(filter.machine_id))
+        )
+      ) {
+        continue
+      }
+      if (filter.session_id && !(b.scope_kind === 'session' && b.identity_id === String(filter.session_id))) continue
+      if (nodeKey && (b.node_key || formatNodeKey(b.node_type, b.node_id)) !== String(nodeKey)) continue
+      if (b?.scope_kind === 'session' && b?.identity_id) removedSessionIds.push(b.identity_id)
+      this.#liveStickyBindings.delete(k)
+    }
+    return removedSessionIds
   }
 
   get client() {
@@ -960,6 +1582,18 @@ export class SchedulerRuntime {
     this.#externalLoadProvider = typeof fn === 'function' ? fn : null
   }
 
+  registerStickyCleanupHook(fn) {
+    if (typeof fn !== 'function') return () => {}
+    this.#stickyCleanupHooks.add(fn)
+    return () => {
+      this.#stickyCleanupHooks.delete(fn)
+    }
+  }
+
+  setResetSlotKernelHandler(fn) {
+    this.#resetSlotKernel = typeof fn === 'function' ? fn : null
+  }
+
   #resolveDb() {
     try {
       return this.#getDb?.() || null
@@ -980,32 +1614,675 @@ export class SchedulerRuntime {
     return typeof this.#proxyPool === 'function' ? this.#proxyPool() : this.#proxyPool
   }
 
-  #loadGeminiEnvs() {
+  #resolvePgPool(db = this.#resolveDb()) {
+    if (this.#pgPool) return this.#pgPool
+    if (db?.engine === 'postgres') return getPgPool() || null
+    return null
+  }
+
+  #resolveRuntimeRepo() {
+    return this.#accountQuota?.runtimeRepo || this.#resolvePoolScheduler()?.runtimeRepo || null
+  }
+
+  #resolveSnapshotCache(db = this.#resolveDb()) {
+    const runtimeRepo = this.#resolveRuntimeRepo()
+    const target =
+      this.#schedulerCache ||
+      (db && isDbOpen() && db === getDb() ? getCacheRuntime().scheduler : this.#localSnapshotCache)
+    if (runtimeRepo !== this.#lastRuntimeRepo) {
+      this.#lastRuntimeRepo = runtimeRepo
+      target?.invalidateSchedulingSnapshot?.({ broadcast: false })
+    }
+    return target
+  }
+
+  #candidateClaudeVms(vmsHint = null) {
+    if (Array.isArray(vmsHint)) {
+      return vmsHint.filter((vm) => vm?.id && !isCodexVm(vm))
+    }
+    const out = []
+    for (const [nodeKey, nodeCfg] of this.#nodesByKey.entries()) {
+      if (nodeCfg.node_type !== 'claude_vm') continue
+      const inv = this.#inventoryByKey.get(nodeKey)
+      if (inv?.item?.id) out.push(inv.item)
+    }
+    return out
+  }
+
+  #resolveCodexRuntimeStore() {
+    return this.#codexRuntimeStore || getActiveCodexRuntimeStore() || null
+  }
+
+  #resolveDailySessionGate() {
+    return typeof this.#dailySessionGate === 'function' ? this.#dailySessionGate() : this.#dailySessionGate || null
+  }
+
+  #resolveClaudeVmById(vmId) {
+    const id = String(vmId || '').trim()
+    if (!id) return null
+    const live = (this.#getVms() || []).find((vm) => vm?.id === id && !isCodexVm(vm))
+    if (live) return live
+    const inv = this.#inventoryByKey.get(formatNodeKey('claude_vm', id))?.item
+    return inv && !isCodexVm(inv) ? inv : null
+  }
+
+  #ensureDailySessionHeartbeat() {
+    if (this.#dailySessionHeartbeatTimer || this.#dailySessionLeases.size === 0) return
+    this.#dailySessionHeartbeatTimer = setInterval(() => {
+      if (this.#dailySessionLeases.size === 0) {
+        this.#stopDailySessionHeartbeat()
+        return
+      }
+      const dailyGate = this.#resolveDailySessionGate()
+      try {
+        dailyGate?.heartbeatReservations?.(Date.now())
+      } catch {}
+    }, 60_000)
+    this.#dailySessionHeartbeatTimer.unref?.()
+  }
+
+  #stopDailySessionHeartbeat() {
+    if (this.#dailySessionHeartbeatTimer) {
+      clearInterval(this.#dailySessionHeartbeatTimer)
+      this.#dailySessionHeartbeatTimer = null
+    }
+  }
+
+  #isClaudeQuotaGuardBlocking(vm, now = Date.now()) {
+    if (!vm?.id || isCodexVm(vm)) return false
+    const cache = this.#resolveSnapshotCache()
+    const schedSnap =
+      cache?.getSchedulingSnapshotSync?.(() => this.#loadSchedulingSnapshotSync({ vmsHint: [vm] }), { now }) || null
+    const raw = schedSnap?.byVmId?.get?.(vm.id) || this.#rawVm(vm) || vm
+    const accountId =
+      schedSnap?.accountIdByVmId?.get?.(vm.id) || raw?.claude?.account_uuid || raw?.account_uuid || vm.id
+    const entry =
+      (accountId ? schedSnap?.byAccountId?.get?.(String(accountId)) : null) ||
+      schedSnap?.byAccountVmId?.get?.(vm.id) ||
+      null
+    const account = entry?.account || rawAccountForVm(this.#accountQuota, raw, accountId) || null
+    if (!account?.unified) return false
+    return this.#claudeQuotaGuardLevel({ raw, accountId, account, state: entry?.state || null }, now) === 'continuing'
+  }
+
+  #resolveClaudeSiblingVms(vm, fallbackNodeKey = '') {
+    const targets = new Map()
+    const targetAccountKey = vm ? resolveAccountSessionKey(vm) : ''
+    if (targetAccountKey) {
+      for (const candidate of this.#getVms() || []) {
+        if (!candidate?.id || isCodexVm(candidate)) continue
+        if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
+        targets.set(formatNodeKey('claude_vm', candidate.id), candidate)
+      }
+      for (const [key, rec] of this.#inventoryByKey.entries()) {
+        if (!key.startsWith('claude_vm:') || targets.has(key)) continue
+        const candidate = rec?.item
+        if (!candidate || isCodexVm(candidate)) continue
+        if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
+        targets.set(key, candidate)
+      }
+    }
+    if (fallbackNodeKey && !targets.has(fallbackNodeKey)) {
+      targets.set(fallbackNodeKey, vm || null)
+    }
+    return targets
+  }
+
+  #notifyDailySessionBlock(vm, nodeKey, blocked, now = Date.now()) {
+    if (!nodeKey || this.#client?.stopped) return
+    const dailyGate = this.#resolveDailySessionGate()
+    const targets = this.#resolveClaudeSiblingVms(vm, nodeKey)
+    const updates = []
+    for (const [targetKey, targetVm] of targets.entries()) {
+      const nextBlocked =
+        targetKey === nodeKey
+          ? Boolean(blocked)
+          : dailyGate && targetVm
+            ? Boolean(dailyGate.isVmNewSessionsBlocked(targetVm, now))
+            : Boolean(blocked)
+      if (!nextBlocked && targetVm && this.#isClaudeQuotaGuardBlocking(targetVm, now)) continue
+      updates.push({ node_key: targetKey, new_sessions_blocked: nextBlocked })
+    }
+    if (!updates.length) return
+    if (typeof this.#client?.enqueueTelemetry === 'function') {
+      try {
+        this.#client.enqueueTelemetry(updates)
+        return
+      } catch {}
+    }
+    if (typeof this.#client?.pushTelemetry === 'function') {
+      void this.#client.pushTelemetry(updates).catch(() => {})
+    }
+  }
+
+  async #releaseTrackedDailySessionLeaseAsync(leaseId, now = Date.now()) {
+    const id = String(leaseId || '').trim()
+    if (!id) return null
+    const entry = this.#dailySessionLeases.get(id)
+    if (!entry) return null
+    this.#dailySessionLeases.delete(id)
+    if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
+    const dailyGate = this.#resolveDailySessionGate()
+    if (dailyGate && (entry.tracked || entry.reserved)) {
+      const rel =
+        typeof dailyGate.releaseReservationAsync === 'function'
+          ? await dailyGate.releaseReservationAsync(id, now)
+          : dailyGate.releaseReservation(id, now)
+      if (rel?.uncapped) {
+        this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
+      }
+      return rel
+    }
+    return null
+  }
+
+  #clearTrackedDailySessionLeases(now = Date.now()) {
+    this.#stopDailySessionHeartbeat()
+    const dailyGate = this.#resolveDailySessionGate()
+    if (dailyGate && this.#dailySessionLeases.size) {
+      for (const [leaseId, entry] of this.#dailySessionLeases.entries()) {
+        if (entry?.tracked || entry?.reserved) {
+          try {
+            dailyGate.releaseReservation(leaseId, now)
+          } catch {}
+        }
+      }
+    }
+    this.#dailySessionLeases.clear()
+  }
+
+  #resolveCodexRuntime(vmId, snapshot = null) {
+    if (!vmId) return null
+    const id = String(vmId)
+    const store = this.#resolveCodexRuntimeStore()
+    const fromStore = store?.get?.(id) || null
+    const fromSnap = snapshot?.byCodexRuntimeByVmId?.get?.(id) || null
+    if (fromStore && fromSnap) {
+      if (fromSnap.updated_at && fromStore.updated_at && fromSnap.updated_at > fromStore.updated_at) {
+        return fromSnap
+      }
+      return fromStore
+    }
+    return fromStore || fromSnap || null
+  }
+
+  #buildSnapshotFromParts(
+    byAccountId,
+    byVmId,
+    { authoritative = false, vmsHint = null, byCodexRuntimeByVmId = null } = {},
+  ) {
+    const projectRoot = this.#cfg?.paths?.project || ''
+    const accountIdByVmId = new Map()
+    const claudeVms = this.#candidateClaudeVms(vmsHint)
+
+    if (!authoritative && byAccountId.size === 0 && this.#accountQuota) {
+      const lookup = buildAccountLookup(this.#accountQuota)
+      for (const [id, acc] of lookup.byId) {
+        if (!byAccountId.has(id)) {
+          byAccountId.set(id, { account: acc, state: null, runtime: null })
+        }
+      }
+    }
+
+    for (const item of claudeVms) {
+      const vmId = String(item.id)
+      let raw = byVmId.get(vmId) || null
+      if (!raw && projectRoot) {
+        raw = this.#rawVm(item, { strict: true })
+        if (raw) byVmId.set(vmId, raw)
+      }
+      const effectiveVm = raw || item
+      const accountId = accountIdOf(effectiveVm, projectRoot || null)
+      if (accountId) {
+        const key = String(accountId)
+        accountIdByVmId.set(vmId, key)
+        if (!authoritative) {
+          const existing = byAccountId.get(key)
+          if (!existing?.account) {
+            const acc = rawAccountForVm(this.#accountQuota, effectiveVm, key)
+            if (acc || existing) {
+              const st = existing?.state ?? existing?.runtime ?? null
+              byAccountId.set(key, { account: acc || null, state: st, runtime: st })
+            }
+          }
+        }
+      }
+    }
+
+    const codexRuntimes = byCodexRuntimeByVmId instanceof Map ? byCodexRuntimeByVmId : new Map()
+    if (codexRuntimes.size === 0) {
+      const store = this.#resolveCodexRuntimeStore()
+      const storeMap = store?.allMap?.()
+      if (storeMap instanceof Map) {
+        for (const [k, v] of storeMap) codexRuntimes.set(k, v)
+      }
+    }
+
+    return {
+      byAccountId,
+      byVmId,
+      accountIdByVmId,
+      byCodexRuntimeByVmId: codexRuntimes,
+      authoritative,
+    }
+  }
+
+  #loadSchedulingSnapshotSync({ vmsHint = null } = {}) {
+    const runtimeRepo = this.#resolveRuntimeRepo()
+    const projectRoot = this.#cfg?.paths?.project || ''
+    const byVmId = new Map()
+    let byAccountId = new Map()
+    let byCodexRuntimeByVmId = new Map()
+    let authoritative = false
+
+    if (typeof runtimeRepo?.listAllSnapshots === 'function') {
+      try {
+        byAccountId = runtimeRepo.listAllSnapshots()
+        authoritative = Boolean(runtimeRepo.db)
+      } catch {
+        byAccountId = new Map()
+      }
+    } else if (typeof runtimeRepo?.schedulingSnapshot === 'function') {
+      const claudeVms = this.#candidateClaudeVms(vmsHint)
+      const ids = []
+      const seen = new Set()
+      for (const item of claudeVms) {
+        const vmId = String(item.id)
+        let raw = null
+        if (projectRoot) {
+          raw = this.#rawVm(item, { strict: true })
+          if (raw) byVmId.set(vmId, raw)
+        }
+        const acctId = accountIdOf(raw || item, projectRoot || null)
+        if (acctId && !seen.has(String(acctId))) {
+          seen.add(String(acctId))
+          ids.push(String(acctId))
+        }
+      }
+      if (ids.length) {
+        try {
+          const snaps = runtimeRepo.schedulingSnapshot(ids)
+          if (snaps instanceof Map) {
+            for (const [k, v] of snaps) {
+              if (!k) continue
+              const st = v?.state ?? v?.runtime ?? null
+              byAccountId.set(String(k), { account: v?.account ?? null, state: st, runtime: st })
+            }
+          }
+        } catch {}
+      }
+    } else if (typeof runtimeRepo?.list === 'function') {
+      try {
+        for (const row of runtimeRepo.list() || []) {
+          if (row?.account_id) {
+            byAccountId.set(String(row.account_id), { account: null, state: row, runtime: row })
+          }
+        }
+      } catch {}
+    }
+
+    const store = this.#resolveCodexRuntimeStore()
+    if (store?.allMap) {
+      byCodexRuntimeByVmId = store.allMap()
+    } else {
+      const db = this.#resolveDb()
+      if (db && db.engine !== 'postgres') {
+        try {
+          byCodexRuntimeByVmId = new CodexRuntimeRepo(db).listMap()
+        } catch {}
+      }
+    }
+
+    return this.#buildSnapshotFromParts(byAccountId, byVmId, { authoritative, vmsHint, byCodexRuntimeByVmId })
+  }
+
+  async #loadSchedulingSnapshotAsync({ vmsHint = null } = {}) {
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    const runtimeRepo = this.#resolveRuntimeRepo()
+
+    if (pgPool && typeof pgPool.query === 'function' && (!runtimeRepo || runtimeRepo.db)) {
+      const store = this.#resolveCodexRuntimeStore()
+      const loadCodex = Boolean(
+        this.#hasCodexNodes || store || (Array.isArray(vmsHint) && vmsHint.some((v) => isCodexVm(v))),
+      )
+      const [byAccountId, byVmId, byCodexRuntimeByVmId] = await Promise.all([
+        listAllSnapshotsAsync(pgPool),
+        listAllVmsAsync(pgPool),
+        loadCodex ? listAllCodexRuntimeAsync(pgPool).catch(() => new Map()) : Promise.resolve(new Map()),
+      ])
+      if (loadCodex && byCodexRuntimeByVmId.size > 0) {
+        store?.adoptSnapshot?.(byCodexRuntimeByVmId)
+      }
+      return this.#buildSnapshotFromParts(byAccountId, byVmId, {
+        authoritative: true,
+        vmsHint,
+        byCodexRuntimeByVmId,
+      })
+    }
+    return this.#loadSchedulingSnapshotSync({ vmsHint })
+  }
+
+  async #ensureSchedulingSnapshotAsync({ vmsHint = null, forceRefresh = false } = {}) {
+    const cache = this.#resolveSnapshotCache()
+    return cache.getSchedulingSnapshotAsync(() => this.#loadSchedulingSnapshotAsync({ vmsHint }), { forceRefresh })
+  }
+
+  #getOrWarmSnapshotForRequest(params = {}) {
+    if (params.apiKeyScope || params.api_key_scope) return null
+    const model = String(params.model || '').trim()
+    if (!model) return null
+    const pinNodeKey = params.pinNodeKey ?? params.pin_node_key ?? null
+    if (pinNodeKey) return null
+    const nodeTypes = params.nodeTypes || params.node_types || null
+    const wantClaude = !Array.isArray(nodeTypes) || nodeTypes.length === 0 || nodeTypes.includes('claude_vm')
+    const wantCodex = !Array.isArray(nodeTypes) || nodeTypes.length === 0 || nodeTypes.includes('codex_vm')
+    if (
+      this.#nodesByKey.size === 0 ||
+      ((!wantClaude || !this.#hasClaudeNodes) && (!wantCodex || !this.#hasCodexNodes))
+    ) {
+      return null
+    }
+
+    const db = this.#resolveDb()
+    const cache = this.#resolveSnapshotCache(db)
+    const asyncLoader = () => this.#loadSchedulingSnapshotAsync()
+    const peek = cache.peekSchedulingSnapshot({ asyncRefresher: asyncLoader })
+    if (peek.hit) return peek.snapshot
+
+    const pgPool = this.#resolvePgPool(db)
+    if ((pgPool && typeof pgPool.query === 'function') || cache.cache?.hasRedis) {
+      return cache.getSchedulingSnapshotAsync(asyncLoader)
+    }
+    return cache.getSchedulingSnapshotSync(() => this.#loadSchedulingSnapshotSync(), {
+      asyncRefresher: asyncLoader,
+    })
+  }
+
+  #shouldCacheEndpoints(pgPool = this.#resolvePgPool()) {
+    if (this.#auxCacheTtlMs <= 0) return false
+    if (this.#auxCacheExplicit) return true
+    return Boolean(pgPool || this.#apiEndpointStore?.db || this.#apiEndpointStore?.repo?.db)
+  }
+
+  #shouldCacheGeminiOwners(pgPool = this.#resolvePgPool()) {
+    if (this.#auxCacheTtlMs <= 0) return false
+    if (this.#auxCacheExplicit) return true
+    return Boolean(pgPool || this.#geminiOwnersRepo?.db || (this.#resolveDb() && isDbOpen()))
+  }
+
+  #shouldCacheGeminiEnvs(pgPool = this.#resolvePgPool()) {
+    if (this.#auxCacheTtlMs <= 0) return false
+    if (this.#auxCacheExplicit) return true
+    return Boolean(pgPool)
+  }
+
+  #loadGeminiEnvs({ forceRefresh = false, now = Date.now() } = {}) {
     const gSched = this.#resolveGeminiScheduler()
     if (!gSched) return []
+    const cacheable = this.#shouldCacheGeminiEnvs()
+    const ttlMs = Math.min(this.#auxCacheTtlMs, DEFAULT_GEMINI_ENVS_TTL_MS)
+    if (cacheable && !forceRefresh && this.#geminiEnvsCache && now - this.#geminiEnvsCache.loadedAt < ttlMs) {
+      return this.#geminiEnvsCache.value
+    }
     try {
       const list = gSched.listEnvironments?.() || gSched.snapshot?.()?.accounts || []
-      return Array.isArray(list) ? list : []
+      const result = Array.isArray(list) ? list : []
+      if (cacheable) this.#geminiEnvsCache = { value: result, loadedAt: now }
+      return result
     } catch {
       return []
     }
   }
 
-  #loadGeminiOwnerMap() {
+  #loadGeminiOwnerMap({ forceRefresh = false, now = Date.now() } = {}) {
+    if (!this.#geminiOwnersRepo) return null
+    const cacheable = this.#shouldCacheGeminiOwners()
+    if (
+      cacheable &&
+      !forceRefresh &&
+      this.#geminiOwnerMapCache &&
+      now - this.#geminiOwnerMapCache.loadedAt < this.#auxCacheTtlMs
+    ) {
+      return this.#geminiOwnerMapCache.value
+    }
     try {
-      return this.#geminiOwnersRepo?.ownerMap?.() || null
+      const map = this.#geminiOwnersRepo?.ownerMap?.() || null
+      if (cacheable) this.#geminiOwnerMapCache = { value: map, loadedAt: now }
+      return map
     } catch {
       return null
     }
   }
 
-  #loadApiEndpoints() {
+  #loadApiEndpoints({ forceRefresh = false, now = Date.now() } = {}) {
+    if (!this.#apiEndpointStore) return []
+    const cacheable = this.#shouldCacheEndpoints()
+    if (
+      cacheable &&
+      !forceRefresh &&
+      this.#apiEndpointsCache &&
+      now - this.#apiEndpointsCache.loadedAt < this.#auxCacheTtlMs
+    ) {
+      return this.#apiEndpointsCache.value
+    }
     try {
       const list = this.#apiEndpointStore?.listRaw?.() ?? this.#apiEndpointStore?.list?.() ?? []
-      return Array.isArray(list) ? list : []
+      const result = Array.isArray(list) ? list : []
+      if (cacheable) this.#apiEndpointsCache = { value: result, loadedAt: now }
+      return result
     } catch {
       return []
     }
+  }
+
+  async #queryApiEndpointsPgAsync(pgPool) {
+    const epRes = await pgPool.query(
+      `SELECT id, name, disabled, prefix, base_url, headers_json, disable_cooling,
+              priority, kind, protocol, risk_review_enabled, body_policy,
+              owner_user_id, created_at, updated_at
+       FROM api_endpoints
+       ORDER BY priority DESC, created_at, id`,
+    )
+    const epRows = epRes?.rows || []
+    if (!epRows.length) return []
+    const epIds = epRows.map((r) => String(r.id))
+    const [keysRes, modelsRes] = await Promise.all([
+      pgPool.query(
+        `SELECT id, endpoint_id, proxy_url, proxy_id, disabled, cooldown_until, created_at
+         FROM api_endpoint_keys
+         WHERE endpoint_id = ANY($1::text[])
+         ORDER BY created_at, id`,
+        [epIds],
+      ),
+      pgPool.query(
+        `SELECT id, endpoint_id, sort, upstream_name, alias, image, thinking_levels_json
+         FROM api_endpoint_models
+         WHERE endpoint_id = ANY($1::text[])
+         ORDER BY sort, id`,
+        [epIds],
+      ),
+    ])
+    const keysByEp = new Map()
+    for (const k of keysRes?.rows || []) {
+      const eid = String(k.endpoint_id)
+      let list = keysByEp.get(eid)
+      if (!list) {
+        list = []
+        keysByEp.set(eid, list)
+      }
+      list.push({
+        id: k.id,
+        endpoint_id: k.endpoint_id,
+        proxy_url: k.proxy_url || '',
+        proxy_id: k.proxy_id || '',
+        disabled: Boolean(k.disabled),
+        cooldown_until: k.cooldown_until || null,
+        created_at: k.created_at,
+      })
+    }
+    const modelsByEp = new Map()
+    for (const m of modelsRes?.rows || []) {
+      const eid = String(m.endpoint_id)
+      let list = modelsByEp.get(eid)
+      if (!list) {
+        list = []
+        modelsByEp.set(eid, list)
+      }
+      let levels = null
+      try {
+        levels = m.thinking_levels_json ? JSON.parse(m.thinking_levels_json) : null
+      } catch {
+        levels = null
+      }
+      list.push({
+        id: m.id,
+        endpoint_id: m.endpoint_id,
+        sort: Number(m.sort) || 0,
+        name: m.upstream_name,
+        alias: m.alias,
+        image: Boolean(m.image),
+        thinking: levels ? { levels } : undefined,
+      })
+    }
+    return epRows.map((row) => {
+      let headers = {}
+      try {
+        headers = row.headers_json ? JSON.parse(row.headers_json) : {}
+      } catch {
+        headers = {}
+      }
+      return {
+        id: row.id,
+        name: row.name,
+        disabled: Boolean(row.disabled),
+        prefix: row.prefix || '',
+        base_url: row.base_url,
+        headers,
+        disable_cooling: Boolean(row.disable_cooling),
+        priority: Number(row.priority) || 0,
+        kind: row.kind || 'custom',
+        protocol: row.protocol || 'anthropic',
+        risk_review_enabled: Boolean(row.risk_review_enabled),
+        body_policy: row.body_policy === 'persona' ? 'persona' : 'caller',
+        owner_user_id: row.owner_user_id ? String(row.owner_user_id).trim() || null : null,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        api_key_entries: keysByEp.get(String(row.id)) || [],
+        models: modelsByEp.get(String(row.id)) || [],
+      }
+    })
+  }
+
+  async #ensureApiEndpointsAsync(pgPool, { forceRefresh = false, now = Date.now() } = {}) {
+    if (!this.#apiEndpointStore) return []
+    if (!pgPool || typeof pgPool.query !== 'function') {
+      return this.#loadApiEndpoints({ forceRefresh, now })
+    }
+    // Preserve custom non-DB test mocks (e.g. `{ listRaw: () => fx.endpoints }`)
+    const storeDb = this.#apiEndpointStore?.db || this.#apiEndpointStore?.repo?.db || null
+    if (!storeDb && !this.#auxCacheExplicit) {
+      return this.#loadApiEndpoints({ forceRefresh, now })
+    }
+    if (
+      !forceRefresh &&
+      this.#auxCacheTtlMs > 0 &&
+      this.#apiEndpointsCache &&
+      now - this.#apiEndpointsCache.loadedAt < this.#auxCacheTtlMs
+    ) {
+      return this.#apiEndpointsCache.value
+    }
+    if (!forceRefresh && this.#apiEndpointsInflight) return this.#apiEndpointsInflight
+
+    const p = (async () => {
+      const client = getCacheRuntime()?.client
+      if (!forceRefresh && this.#auxCacheTtlMs > 0 && client?.enabled && client.hasRedis) {
+        try {
+          const hit = await client.get(AUX_ENDPOINTS_KEY, {
+            useL2: true,
+            prefixes: [AUX_CACHE_PREFIX],
+            maxL1TtlMs: this.#auxCacheTtlMs,
+          })
+          if (hit?.hit && Array.isArray(hit.value)) {
+            this.#apiEndpointsCache = { value: hit.value, loadedAt: Date.now() }
+            return hit.value
+          }
+        } catch {}
+      }
+      const list = await this.#queryApiEndpointsPgAsync(pgPool)
+      const loadedAt = Date.now()
+      this.#apiEndpointsCache = { value: list, loadedAt }
+      if (this.#auxCacheTtlMs > 0 && client?.enabled && client.hasRedis) {
+        client
+          .set(AUX_ENDPOINTS_KEY, list, {
+            ttlMs: this.#auxCacheTtlMs,
+            l1TtlMs: this.#auxCacheTtlMs,
+            prefixes: [AUX_CACHE_PREFIX],
+          })
+          .catch(() => {})
+      }
+      return list
+    })().finally(() => {
+      if (this.#apiEndpointsInflight === p) this.#apiEndpointsInflight = null
+    })
+    this.#apiEndpointsInflight = p
+    return p
+  }
+
+  async #ensureGeminiOwnerMapAsync(pgPool, { forceRefresh = false, now = Date.now() } = {}) {
+    if (!this.#geminiOwnersRepo) return null
+    if (!pgPool || typeof pgPool.query !== 'function') {
+      return this.#loadGeminiOwnerMap({ forceRefresh, now })
+    }
+    if (
+      !forceRefresh &&
+      this.#auxCacheTtlMs > 0 &&
+      this.#geminiOwnerMapCache &&
+      now - this.#geminiOwnerMapCache.loadedAt < this.#auxCacheTtlMs
+    ) {
+      return this.#geminiOwnerMapCache.value
+    }
+    if (!forceRefresh && this.#geminiOwnersInflight) return this.#geminiOwnersInflight
+
+    const p = (async () => {
+      const client = getCacheRuntime()?.client
+      if (!forceRefresh && this.#auxCacheTtlMs > 0 && client?.enabled && client.hasRedis) {
+        try {
+          const hit = await client.get(AUX_GEMINI_OWNERS_KEY, {
+            useL2: true,
+            prefixes: [AUX_CACHE_PREFIX],
+            maxL1TtlMs: this.#auxCacheTtlMs,
+          })
+          if (hit?.hit && Array.isArray(hit.value)) {
+            const restored = new Map(hit.value)
+            this.#geminiOwnerMapCache = { value: restored, loadedAt: Date.now() }
+            return restored
+          }
+        } catch {}
+      }
+      const res = await pgPool.query('SELECT env_id, owner_user_id FROM gemini_environment_owners')
+      const out = new Map()
+      for (const row of res?.rows || []) {
+        const envId = String(row?.env_id || '').trim()
+        const owner = String(row?.owner_user_id || '').trim()
+        if (envId && owner) out.set(envId, owner)
+      }
+      this.#geminiOwnerMapCache = { value: out, loadedAt: Date.now() }
+      if (this.#auxCacheTtlMs > 0 && client?.enabled && client.hasRedis) {
+        client
+          .set(AUX_GEMINI_OWNERS_KEY, [...out.entries()], {
+            ttlMs: this.#auxCacheTtlMs,
+            l1TtlMs: this.#auxCacheTtlMs,
+            prefixes: [AUX_CACHE_PREFIX],
+          })
+          .catch(() => {})
+      }
+      return out
+    })().finally(() => {
+      if (this.#geminiOwnersInflight === p) this.#geminiOwnersInflight = null
+    })
+    this.#geminiOwnersInflight = p
+    return p
   }
 
   /**
@@ -1016,15 +2293,20 @@ export class SchedulerRuntime {
    * - All `claude_vm`, `codex_vm`, `gemini_env`, and `api_endpoint` nodes
    * - Trusted JEV downgrade pool IDs
    */
-  buildConfigSnapshot({ configVersion = null } = {}) {
+  buildConfigSnapshot({
+    configVersion = null,
+    dbPools: explicitDbPools = null,
+    snapshot: schedSnap = null,
+    riskAuditPolicy: explicitRiskAuditPolicy = undefined,
+  } = {}) {
     const version = configVersion != null ? Number(configVersion) : Math.max(1, this.#configVersion || 1)
     const routing = this.#getRoutingConfig() || {}
     const poolRouting = routing.pool || {}
     const concRouting = routing.concurrency || {}
     const db = this.#resolveDb()
 
-    let dbPools = []
-    if (db) {
+    let dbPools = Array.isArray(explicitDbPools) ? explicitDbPools : []
+    if (!Array.isArray(explicitDbPools) && db) {
       try {
         dbPools = new SchedulerPoolsRepo(db).list()
       } catch {
@@ -1057,9 +2339,11 @@ export class SchedulerRuntime {
     const apiMembers = []
 
     for (let i = 0; i < vms.length; i += 1) {
-      const vm = vms[i]
-      if (!vm?.id) continue
-      const codex = isCodexVm(vm)
+      const rawVm = vms[i]
+      if (!rawVm?.id) continue
+      const codex = isCodexVm(rawVm)
+      const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
+      const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_id = String(vm.id)
       const node_key = formatNodeKey(node_type, node_id)
@@ -1125,13 +2409,9 @@ export class SchedulerRuntime {
         provider: codex ? 'openai' : 'anthropic',
         protocol: codex ? 'openai' : 'anthropic',
         owner_id: owner,
-        plan_tier:
-          vm?.claude?.account_tier ||
-          vm?.account_tier ||
-          vm?.codex?.plan_type ||
-          vm?.plan_type ||
-          vm?.chatgpt_plan_type ||
-          null,
+        plan_tier: codex
+          ? vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null
+          : vm?.claude?.account_tier || vm?.account_tier || null,
         weight_tier_mode: schedInfo.mode === 'auto' ? 'auto7d_reset' : 'manual',
         weight_tier: clampInt(schedInfo.level, 1, 10, 5),
         auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
@@ -1326,18 +2606,20 @@ export class SchedulerRuntime {
       }
     }
 
-    let riskAuditPolicy = null
-    try {
-      const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
-      if (settingsObj && typeof settingsObj.get === 'function') {
-        riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
-      } else if (settingsObj && typeof settingsObj === 'object') {
-        riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
-      } else if (db) {
-        riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+    let riskAuditPolicy = explicitRiskAuditPolicy === undefined ? null : explicitRiskAuditPolicy
+    if (explicitRiskAuditPolicy === undefined) {
+      try {
+        const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
+        if (settingsObj && typeof settingsObj.get === 'function') {
+          riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
+        } else if (settingsObj && typeof settingsObj === 'object') {
+          riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
+        } else if (db) {
+          riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+        }
+      } catch {
+        riskAuditPolicy = null
       }
-    } catch {
-      riskAuditPolicy = null
     }
     const configuredDowngradeIds = [
       routing?.jev?.downgrade_pool_id,
@@ -1419,6 +2701,9 @@ export class SchedulerRuntime {
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
     this.#inventoryByKey = inventoryByKey
+    this.#hasClaudeNodes = claudeMembers.length > 0
+    this.#hasCodexNodes = codexMembers.length > 0
+    this.#resolveSnapshotCache(db)?.invalidateSchedulingSnapshot?.({ broadcast: false })
     return snapshot
   }
 
@@ -1426,22 +2711,42 @@ export class SchedulerRuntime {
    * Build high-frequency node telemetry updates pushed to `/internal/v1/nodes/telemetry`
    * (zero `config_version` bump, zero `ArcSwap` rebuild).
    */
-  buildTelemetryBatch({ now = Date.now() } = {}) {
+  buildTelemetryBatch({ now = Date.now(), snapshot = null } = {}) {
     const updates = []
     const vms = this.#getVms() || []
-    const acctLookup = buildAccountLookup(this.#accountQuota)
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    let schedSnap = snapshot
+    if (!schedSnap) {
+      const cache = this.#resolveSnapshotCache(db)
+      if (pgPool && typeof pgPool.query === 'function') {
+        schedSnap = cache.getSchedulingSnapshotSync(() => this.#loadSchedulingSnapshotSync({ vmsHint: vms }), {
+          now,
+          asyncRefresher: () => this.#loadSchedulingSnapshotAsync({ vmsHint: vms }),
+        })
+      } else {
+        const fresh = this.#loadSchedulingSnapshotSync({ vmsHint: vms })
+        schedSnap = cache.primeSchedulingSnapshot(fresh, { now })
+      }
+    }
+    const acctLookup =
+      schedSnap?.authoritative || (schedSnap?.byAccountId?.size ?? 0) > 0
+        ? buildAccountLookupFromSnapshot(schedSnap.byAccountId)
+        : buildAccountLookup(this.#accountQuota)
     const externalVms = this.#externalLoadProvider?.() || {}
     const routing = this.#getRoutingConfig() || {}
     const quotaPolicy = normalizeOpenAIQuotaPolicy(routing.codex?.quota || {})
-    const gateCtx = this.#claudeNodeGateContext()
+    const gateCtx = this.#claudeNodeGateContext(schedSnap)
 
-    for (const vm of vms) {
-      if (!vm?.id) continue
-      const codex = isCodexVm(vm)
+    for (const rawVm of vms) {
+      if (!rawVm?.id) continue
+      const codex = isCodexVm(rawVm)
+      const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
+      const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_key = formatNodeKey(node_type, vm.id)
       const acct = findAccountForVm(vm, acctLookup)
-      const { u5, u7 } = extractQuotaPctsForVm(vm, acct)
+      const { u5, u7 } = extractQuotaPctsForVm(vm, acct, now)
 
       const statusLower = String(vm.status || '').toLowerCase()
       const hardDown =
@@ -1480,20 +2785,36 @@ export class SchedulerRuntime {
       // root (as 238 did); without one there is nothing to read.
       let newSessionsBlocked = false
       if (schedulable && !codex && gateCtx.projectRoot) {
-        const gateReason = this.#claudeNodeGateReason(vm, acct, gateCtx, now)
+        const resolved = this.#resolveClaudeGateInputs(vm, gateCtx)
+        const gateReason = resolved ? this.#claudeNodeGateReason(vm, resolved, gateCtx, now) : null
         if (gateReason) {
           schedulable = false
           unschedReason = gateReason
-        } else {
+        } else if (resolved) {
           // 238 quotaGuardLevel: `stop` removes the account, `continuing` keeps
           // only conversations already pinned to it.
-          const guard = this.#claudeQuotaGuardLevel(vm, gateCtx, now)
+          const guard = this.#claudeQuotaGuardLevel(resolved, now)
           if (guard === 'stop') {
             schedulable = false
             unschedReason = 'quota_guard_stop'
           } else if (guard === 'continuing') {
             newSessionsBlocked = true
           }
+        }
+      }
+
+      if (schedulable && !codex) {
+        const dailyGate = this.#resolveDailySessionGate()
+        if (dailyGate?.hydrationError) {
+          dailyGate.maybeRetryHydration?.(now)
+        }
+        if (dailyGate?.isVmNewSessionsBlocked?.(vm, now)) {
+          newSessionsBlocked = true
+        }
+        const reason = claudeQuotaGate({ vm, account: acct, routing, now })
+        if (reason) {
+          schedulable = false
+          unschedReason = reason
         }
       }
 
@@ -1550,6 +2871,7 @@ export class SchedulerRuntime {
       else if (!schedFlag) unschedReason = String(env?.unschedulable_reason || 'schedulable_false')
       else if (!healthy) unschedReason = String(env?.error || env?.health_error || 'unhealthy')
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
+      const quotaPct = geminiAggregateQuotaPct(env?.account, now)
       updates.push({
         node_key,
         schedulable,
@@ -1559,28 +2881,14 @@ export class SchedulerRuntime {
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
+        ...(quotaPct != null ? { quota_util_5h_pct: quotaPct } : {}),
       })
     }
 
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
-      const node_id = String(ep?.id || '').trim()
-      if (!node_id) continue
-      const node_key = formatNodeKey('api_endpoint', node_id)
-      const disabled = Boolean(ep?.disabled)
-      const hasKey = endpointHasReadyKey(ep, now)
-      const schedulable = !disabled && hasKey
-      const unschedReason = disabled ? 'disabled' : !hasKey ? 'no_ready_api_key' : null
-      updates.push({
-        node_key,
-        schedulable,
-        unschedulable_reason: unschedReason,
-        active_hours_ok: true,
-        host_memory_pressure: false,
-        proxy_ready: true,
-        crag_license_ok: true,
-        external_in_flight: 0,
-      })
+      const upd = buildApiEndpointTelemetryUpdate(ep, now)
+      if (upd) updates.push(upd)
     }
 
     return updates
@@ -1597,29 +2905,40 @@ export class SchedulerRuntime {
     }
   }
 
-  /** Shared per-batch inputs for `claudeNodeGate` (one runtime-table read per batch). */
-  #claudeNodeGateContext() {
+  /** Shared per-batch inputs for `claudeNodeGate` reusing the prefetched snapshot. */
+  #claudeNodeGateContext(snapshot = null) {
     const projectRoot = this.#cfg?.paths?.project || ''
     const poolScheduler = this.#resolvePoolScheduler()
-    const runtimeById = new Map()
-    try {
-      const repo = this.#accountQuota?.runtimeRepo || poolScheduler?.runtimeRepo
-      for (const row of repo?.list?.() || []) {
-        if (row?.account_id) runtimeById.set(String(row.account_id), row)
-        if (row?.vm_id && !runtimeById.has(`vm:${row.vm_id}`)) runtimeById.set(`vm:${row.vm_id}`, row)
-      }
-    } catch {}
-    return { projectRoot, poolScheduler, runtimeById }
+    return {
+      projectRoot,
+      poolScheduler,
+      snapshot,
+      byVmId: snapshot?.byVmId || new Map(),
+      byAccountId: snapshot?.byAccountId || new Map(),
+      byAccountVmId: snapshot?.byAccountVmId || new Map(),
+      accountIdByVmId: snapshot?.accountIdByVmId || new Map(),
+      authoritative: Boolean(snapshot?.authoritative),
+    }
   }
 
-  #claudeNodeGateReason(vm, acct, ctx, now) {
-    const { projectRoot, poolScheduler, runtimeById } = ctx
-    // Judge vm.json only; a flattened summary lacks proxy/credential fields.
-    const raw = this.#rawVm(vm, { strict: true })
+  /** Resolve raw VM, account, and runtime state ONCE per VM from the batch snapshot. */
+  #resolveClaudeGateInputs(vm, ctx) {
+    const vmId = String(vm?.id || '')
+    if (!vmId) return null
+    // Judge vm.json / mirrored vm_json only; a flattened summary lacks proxy/credential fields.
+    const raw = ctx.byVmId.get(vmId) || null
     if (!raw) return null
-    const accountId = accountIdOf(raw, projectRoot || null)
-    const account = rawAccountForVm(this.#accountQuota, raw, accountId) || null
-    const state = runtimeById.get(String(accountId)) || runtimeById.get(`vm:${vm.id}`) || null
+    const accountId = ctx.accountIdByVmId.get(vmId) || raw?.claude?.account_uuid || vmId
+    const entry = (accountId ? ctx.byAccountId.get(String(accountId)) : null) || ctx.byAccountVmId.get(vmId) || null
+    const account =
+      entry?.account || (!ctx.authoritative ? rawAccountForVm(this.#accountQuota, raw, accountId) : null) || null
+    const state = entry?.state || entry?.runtime || null
+    return { raw, accountId, account, state }
+  }
+
+  #claudeNodeGateReason(vm, resolved, ctx, now) {
+    const { projectRoot, poolScheduler } = ctx
+    const { raw, account, state } = resolved
     const ttl = Math.max(5_000, Number(poolScheduler?.config?.worker_health_ttl_ms) || 5_000)
     const cached = poolScheduler?.healthCache?.get?.(vm.id)
     const health = cached && now - Number(cached.at || 0) <= ttl * 6 ? cached.value : undefined
@@ -1645,11 +2964,8 @@ export class SchedulerRuntime {
     })
   }
 
-  #claudeQuotaGuardLevel(vm, ctx, now) {
-    const raw = this.#rawVm(vm, { strict: true })
-    if (!raw) return 'open'
-    const accountId = accountIdOf(raw, ctx.projectRoot || null)
-    const account = rawAccountForVm(this.#accountQuota, raw, accountId)
+  #claudeQuotaGuardLevel(resolved, now) {
+    const account = resolved?.account
     if (!account?.unified) return 'open'
     try {
       const config = quotaGuardConfigOf(this.#getRoutingConfig()?.quota || {})
@@ -1659,15 +2975,79 @@ export class SchedulerRuntime {
     }
   }
 
-  #buildBootstrapPayload({ controllerEpoch, role }) {
+  async #loadRiskAuditPolicyPgAsync(pgPool) {
+    if (!pgPool || typeof pgPool.query !== 'function') return null
+    try {
+      const res = await pgPool.query('SELECT value FROM settings WHERE key = $1', ['risk_audit_policy'])
+      const raw = res?.rows?.[0]?.value
+      if (raw == null) return null
+      return typeof raw === 'string' ? JSON.parse(raw) : raw
+    } catch {
+      return null
+    }
+  }
+
+  async #buildBootstrapPayload({ controllerEpoch, role }) {
     this.#configVersion = Math.max(1, this.#configVersion + 1)
-    const config_snapshot = this.buildConfigSnapshot({ configVersion: this.#configVersion })
     const now = Date.now()
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
 
+    let dbPools = null
     let active_sticky_bindings = []
     let active_penalties = []
-    if (db) {
+    let sticky_reset_watermarks = []
+    let schedSnap = null
+    let riskAuditPolicy = undefined
+
+    if (pgPool && typeof pgPool.query === 'function') {
+      try {
+        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks] = await Promise.all([
+          listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+          listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
+          listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
+          this.#ensureSchedulingSnapshotAsync().catch(() => null),
+          this.#loadRiskAuditPolicyPgAsync(pgPool),
+          this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+          this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
+          loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
+        ])
+        dbPools = pools
+        schedSnap = snap
+        riskAuditPolicy = riskPolicy
+        sticky_reset_watermarks = mergeResetWatermarks([], resetWatermarks, now)
+        active_sticky_bindings = stickies.map((row) => ({
+          scope_kind: row.scope_kind,
+          pool_id: row.pool_id,
+          model_family: row.model_family,
+          identity_id: row.identity_id,
+          node_key: formatNodeKey(row.node_type, row.node_id),
+          node_type: row.node_type,
+          node_id: row.node_id,
+          machine_id: row.machine_id ?? null,
+          stood_in: Boolean(row.stood_in),
+          bound_at_ms: Number(row.bound_at_ms) || now,
+          last_seen_ms: Number(row.last_seen_ms) || now,
+          expires_at_ms: Number(row.expires_at_ms) || now,
+          hits: Number(row.hits) || 0,
+          generation: Number(row.generation) || 1,
+        }))
+        active_penalties = penalties.map((row) => ({
+          node_key: formatNodeKey(row.node_type, row.node_id),
+          node_type: row.node_type,
+          node_id: row.node_id,
+          model_scope: row.model_scope || '*',
+          reason: row.reason || 'cooldown',
+          cooldown_until_ms: Number(row.cooldown_until_ms) || now,
+          ladder_step: Number(row.ladder_step) || 0,
+          permanent: Number(row.cooldown_until_ms) >= PERMANENT_PENALTY_THRESHOLD_MS,
+          updated_at_ms: Date.parse(row.updated_at || '') || now,
+        }))
+        this.#activePenaltiesCache = { rows: penalties, loadedAt: Date.now() }
+      } catch (err) {
+        this.#onError?.(err, { phase: 'bootstrap_load_pg' })
+      }
+    } else if (db) {
       try {
         const repo = new SchedulerPoolsRepo(db)
         active_sticky_bindings = repo.listLiveStickyBindings(now).map((row) => ({
@@ -1697,12 +3077,23 @@ export class SchedulerRuntime {
           permanent: Number(row.cooldown_until_ms) >= PERMANENT_PENALTY_THRESHOLD_MS,
           updated_at_ms: Date.parse(row.updated_at || '') || now,
         }))
+        sticky_reset_watermarks = loadResetWatermarksSqlite(db, now)
       } catch (err) {
         this.#onError?.(err, { phase: 'bootstrap_load_db' })
       }
     }
 
-    const initial_telemetry = this.buildTelemetryBatch({ now })
+    const config_snapshot = this.buildConfigSnapshot({
+      configVersion: this.#configVersion,
+      dbPools: dbPools ?? undefined,
+      snapshot: schedSnap,
+      riskAuditPolicy,
+    })
+    this.#liveStickyBindings.clear()
+    for (const b of active_sticky_bindings) {
+      this.#liveStickyBindings.set(this.#stickyMapKey(b), b)
+    }
+    const initial_telemetry = this.buildTelemetryBatch({ now, snapshot: schedSnap })
     return {
       controller_epoch: controllerEpoch,
       role,
@@ -1710,13 +3101,29 @@ export class SchedulerRuntime {
       config_snapshot,
       active_sticky_bindings,
       active_penalties,
+      sticky_reset_watermarks,
       initial_telemetry,
     }
   }
 
-  #persistDrainBatch(batch) {
+  async #persistDrainBatch(batch) {
+    this.#applyStickyCacheBatch(batch)
     if (this.isStandby) return
+    const touchedPenalties =
+      (Array.isArray(batch?.penalty_upserts) && batch.penalty_upserts.length > 0) ||
+      (Array.isArray(batch?.penalty_deletes) && batch.penalty_deletes.length > 0)
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
+      if (touchedPenalties) {
+        this.#activePenaltiesCache = null
+        if (this.#activePenaltiesObserved) {
+          void this.refreshActiveNodePenaltiesAsync().catch(() => {})
+        }
+      }
+      return
+    }
     if (!db) return
     const repo = new SchedulerPoolsRepo(db)
     withTransaction(db, () => {
@@ -1765,6 +3172,9 @@ export class SchedulerRuntime {
           model_scope: d.model_scope || '*',
         })
       }
+      if (Array.isArray(batch?.sticky_reset_watermarks) && batch.sticky_reset_watermarks.length > 0) {
+        saveResetWatermarksSqlite(db, batch.sticky_reset_watermarks)
+      }
     })
   }
 
@@ -1808,7 +3218,16 @@ export class SchedulerRuntime {
 
   async shutdown({ drain = true, stopProcess = true, timeoutMs = 2_000 } = {}) {
     this.#stopTelemetryLoop()
+    this.#clearTrackedDailySessionLeases()
     this.#started = false
+    try {
+      this.#unsubAuxInvalidate?.()
+    } catch {}
+    this.#unsubAuxInvalidate = null
+    try {
+      this.#unsubLocalClearer?.()
+    } catch {}
+    this.#unsubLocalClearer = null
     if (this.#ownsClient) {
       return this.#client.shutdown({ drain: drain && !this.isStandby, stopProcess, timeoutMs })
     }
@@ -1826,16 +3245,40 @@ export class SchedulerRuntime {
       this.#syncPending = true
       return this.#syncInFlight
     }
+    const forceAux = /endpoint|gemini|restore|manual|panel|pool/i.test(String(reason || ''))
     const run = async () => {
       let lastRes = { ok: true, applied: false, config_version: this.#configVersion }
       do {
         this.#syncPending = false
         this.#configVersion += 1
-        const snapshot = this.buildConfigSnapshot({ configVersion: this.#configVersion })
+        const db = this.#resolveDb()
+        const pgPool = this.#resolvePgPool(db)
+        let dbPools = null
+        let schedSnap = null
+        let riskAuditPolicy = undefined
+        if (pgPool && typeof pgPool.query === 'function') {
+          if (forceAux) this.#geminiEnvsCache = null
+          ;[dbPools, schedSnap, riskAuditPolicy] = await Promise.all([
+            listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+            this.#ensureSchedulingSnapshotAsync().catch(() => null),
+            this.#loadRiskAuditPolicyPgAsync(pgPool),
+            this.#ensureApiEndpointsAsync(pgPool, { forceRefresh: forceAux }).catch(() => null),
+            this.#ensureGeminiOwnerMapAsync(pgPool, { forceRefresh: forceAux }).catch(() => null),
+          ])
+        } else if (forceAux) {
+          this.invalidateAuxiliaryCaches()
+        }
+        const snapshot = this.buildConfigSnapshot({
+          configVersion: this.#configVersion,
+          dbPools: dbPools ?? undefined,
+          snapshot: schedSnap,
+          riskAuditPolicy,
+        })
         lastRes = await this.#client.syncConfig({
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
         })
+        this.invalidateLiveSnapshot()
       } while (this.#syncPending && !this.#client.stopped)
       return lastRes
     }
@@ -1860,11 +3303,83 @@ export class SchedulerRuntime {
     this.#client.enqueueTelemetry(updates)
   }
 
+  /** Build & enqueue an immediate targeted telemetry update for one Codex VM (e.g. after 429/park/clear). */
+  enqueueCodexVmTelemetry(rawVm, { now = Date.now() } = {}) {
+    if (!rawVm?.id || this.#client?.stopped) return null
+    const codexRt = this.#resolveCodexRuntime(rawVm.id)
+    const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
+    const routing = this.#getRoutingConfig() || {}
+    const quotaPolicy = normalizeOpenAIQuotaPolicy(routing.codex?.quota || {})
+    const { u5, u7 } = extractQuotaPctsForVm(vm, null, now)
+    const statusLower = String(vm.status || '').toLowerCase()
+    const schedOff = vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)
+    const blockedProxy = proxyBlockedReason(vm.proxy)
+    let schedulable = true
+    let unschedReason = null
+    if (vm.unschedulable) {
+      schedulable = false
+      unschedReason =
+        typeof vm.unschedulable === 'object'
+          ? String(vm.unschedulable.reason || vm.unschedulable.code || 'unschedulable')
+          : String(vm.unschedulable)
+    } else if (schedOff) {
+      schedulable = false
+      unschedReason = 'schedulable_false'
+    } else if (statusLower === 'dead' || statusLower === 'error' || statusLower === 'disabled') {
+      schedulable = false
+      unschedReason = `vm_status_${statusLower}`
+    }
+    const tempPark = tempUnschedulableState(vm, now)
+    if (schedulable && tempPark.active) {
+      schedulable = false
+      unschedReason = tempPark.reason || 'temp_unschedulable'
+    } else if (schedulable && isCodexSlotParked(vm, now, quotaPolicy)) {
+      schedulable = false
+      unschedReason = 'codex_slot_parked'
+    }
+    const activeHoursRes = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
+    const memLevel = this.#hostMemoryPressure?.levelForVm?.(vm) ?? hostMemoryLevelForVm(vm)
+    const update = {
+      node_key: formatNodeKey('codex_vm', vm.id),
+      schedulable,
+      unschedulable_reason: unschedReason,
+      active_hours_ok: Boolean(activeHoursRes.active),
+      host_memory_pressure: memLevel === HOST_PRESSURE_CRITICAL,
+      new_sessions_blocked: false,
+      proxy_ready: !blockedProxy,
+      crag_license_ok: true,
+      external_in_flight: 0,
+      ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
+      ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+      ...tempUnschedulableTelemetryFields(vm, now),
+    }
+    this.#client.enqueueTelemetry?.([update])
+    return update
+  }
+
   async pushTelemetryNow(updates = null) {
     if (this.#client.stopped) return { ok: false, updated: 0 }
-    const batch = Array.isArray(updates) ? updates : this.buildTelemetryBatch()
+    let batch = updates
+    if (!Array.isArray(batch)) {
+      const db = this.#resolveDb()
+      const pgPool = this.#resolvePgPool(db)
+      let snapshot = null
+      if (pgPool && typeof pgPool.query === 'function') {
+        const tasks = [
+          this.#ensureSchedulingSnapshotAsync().catch(() => null),
+          this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+        ]
+        if (this.#activePenaltiesObserved) {
+          tasks.push(this.refreshActiveNodePenaltiesAsync().catch(() => null))
+        }
+        ;[snapshot] = await Promise.all(tasks)
+      }
+      batch = this.buildTelemetryBatch({ snapshot })
+    }
     if (!batch.length) return { ok: true, updated: 0 }
-    return this.#client.pushTelemetry(batch)
+    const res = await this.#client.pushTelemetry(batch)
+    this.invalidateLiveSnapshot()
+    return res
   }
 
   pushTelemetry(updates = null) {
@@ -1888,6 +3403,7 @@ export class SchedulerRuntime {
    */
   #computeAllowedNodeKeys({
     model,
+    requestedEffort,
     modelFamily,
     nodeTypes,
     explicitAllowedNodeKeys,
@@ -1896,6 +3412,9 @@ export class SchedulerRuntime {
     poolAccess,
     pinned = false,
     gate = null,
+    snapshot = null,
+    quotaRequest = null,
+    requestRisk = null,
   }) {
     const isMaster = apiKeyKind === 'master' || !apiKeyRecord
     const explicitSet = Array.isArray(explicitAllowedNodeKeys)
@@ -1905,6 +3424,7 @@ export class SchedulerRuntime {
     const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
+      Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
       (!isMaster && normalizeGroupType(apiKeyRecord?.group_type) === 'gemini')
 
     // Fast path: if snapshot has no inventory indexed yet, preserve explicit list as-is.
@@ -1914,24 +3434,20 @@ export class SchedulerRuntime {
 
     // 238 PoolScheduler.checkEligibility: `slotAllowsModel` (plan, per-account
     // model denial, slot allowlist) for every Claude candidate, skipped for a
-    // master pin.
+    // master pin. Read ONCE from L1 SchedulerSnapshotCache (O(1), 0 DB RPCs).
     const routing = this.#getRoutingConfig() || {}
     const fableRequiresMax = fableRequiresMaxEnabled(routing)
     const gateNow = Date.now()
-    const runtimeRepo = this.#accountQuota?.runtimeRepo || this.#resolvePoolScheduler()?.runtimeRepo || null
-    const snapshotCache = new Map()
-    const runtimeSnapshot = (accountId) => {
-      if (!accountId || !runtimeRepo?.schedulingSnapshot) return null
-      const key = String(accountId)
-      if (!snapshotCache.has(key)) {
-        let hit = null
-        try {
-          hit = runtimeRepo.schedulingSnapshot([key])?.get?.(key) || null
-        } catch {}
-        snapshotCache.set(key, hit)
-      }
-      return snapshotCache.get(key)
-    }
+    const needsClaudeSnapshot = Boolean(
+      model && !pinned && this.#hasClaudeNodes && (!typeFilter || typeFilter.has('claude_vm')),
+    )
+    const schedSnap = needsClaudeSnapshot
+      ? snapshot ||
+        this.#resolveSnapshotCache().getSchedulingSnapshotSync(() => this.#loadSchedulingSnapshotSync(), {
+          now: gateNow,
+          asyncRefresher: () => this.#loadSchedulingSnapshotAsync(),
+        })
+      : null
     const denyNode = (reason, nodeKey) => {
       if (!gate) return
       gate.denied ||= {}
@@ -1973,10 +3489,22 @@ export class SchedulerRuntime {
             continue
           }
           if (!pinned && inv?.item) {
-            const raw = this.#rawVm(inv.item)
-            const accountId = accountIdOf(raw, this.#cfg?.paths?.project || null)
-            const snapshot = runtimeSnapshot(accountId)
-            const account = snapshot?.account || rawAccountForVm(this.#accountQuota, raw, accountId)
+            const vmId = String(inv.item.id || nodeCfg.node_id)
+            const raw = schedSnap?.byVmId?.get(vmId) || inv.item
+            const accountId =
+              schedSnap?.accountIdByVmId?.get(vmId) ||
+              raw?.claude?.account_uuid ||
+              inv.item?.claude?.account_uuid ||
+              inv.item?.account_uuid ||
+              vmId
+            const snapEntry =
+              (accountId ? schedSnap?.byAccountId?.get(String(accountId)) : null) ||
+              schedSnap?.byAccountVmId?.get(vmId) ||
+              null
+            const account =
+              snapEntry?.account ||
+              (!schedSnap?.authoritative ? rawAccountForVm(this.#accountQuota, raw, accountId) : null) ||
+              null
             const verdict = slotAllowsModel({ vm: raw, account, model, fableRequiresMax })
             if (!verdict.ok) {
               denyNode(verdict.reason, nodeKey)
@@ -1987,7 +3515,7 @@ export class SchedulerRuntime {
             const wait = claudeModelWaitGate({
               accountId,
               account,
-              state: snapshot?.state || null,
+              state: snapEntry?.state || snapEntry?.runtime || null,
               model,
               accountQuota: this.#accountQuota,
               now: gateNow,
@@ -1995,6 +3523,20 @@ export class SchedulerRuntime {
             if (wait) {
               if (gate) gate.waited = true
               denyNode(wait, nodeKey)
+              continue
+            }
+            const tooLarge = claudeLargeColdQuotaGate({
+              vm: raw,
+              account,
+              accountId,
+              routing,
+              quotaRequest,
+              requestRisk,
+              accountQuota: this.#accountQuota,
+              now: gateNow,
+            })
+            if (tooLarge) {
+              denyNode(tooLarge, nodeKey)
               continue
             }
           }
@@ -2006,7 +3548,8 @@ export class SchedulerRuntime {
           }
         } else if (nodeCfg.node_type === 'gemini_env') {
           if (!allowUnprefixedGemini3p && (modelFamily === 'claude' || modelFamily === 'openai')) continue
-          if (inv?.item && !geminiEnvServesModelLocal(inv.item, model, { allowUnprefixedGemini3p })) continue
+          if (inv?.item && !geminiEnvServesModelLocal(inv.item, model, { allowUnprefixedGemini3p, requestedEffort }))
+            continue
         } else if (nodeCfg.node_type === 'api_endpoint') {
           if (inv?.item && !endpointServesModelLocal(inv.item, model)) continue
         }
@@ -2027,10 +3570,127 @@ export class SchedulerRuntime {
     return matched
   }
 
-  #buildAcquireRequest(params = {}) {
+  #geminiQuotaState(nodeKey, model, requestedEffort, currentEnvs = null) {
+    const node = this.#nodesByKey.get(nodeKey)
+    if (!model || node?.node_type !== 'gemini_env') return { exhausted: false, resetAt: null }
+    const current =
+      currentEnvs || new Map(this.#loadGeminiEnvs().map((env) => [String(env.id ?? env.env_id ?? env.name ?? ''), env]))
+    const env = current.get(node.node_id) || this.#inventoryByKey.get(nodeKey)?.item
+    if (!env) return { exhausted: false, resetAt: null }
+    const rawModels = Array.isArray(env.models)
+      ? env.models
+          .map((entry) => (typeof entry === 'string' ? entry : String(entry?.id ?? entry?.name ?? '')))
+          .filter(Boolean)
+      : []
+    const resolved = resolveUpstreamModel(model, rawModels, {
+      allowUnprefixedNonGemini: true,
+      catalogIndex: indexAccountModelCatalog(env.account),
+      requestedEffort,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
+    }) || { publicId: model, upstreamModel: model }
+    return evaluateGeminiQuota(env.account, resolved)
+  }
+
+  // Apply quota admission even to prebuilt API scopes and switch/fallback requests.
+  #applyGeminiQuotaScope(scope, model, requestedEffort) {
+    if (!model) return scope
+    const current = new Map(this.#loadGeminiEnvs().map((env) => [String(env.id ?? env.env_id ?? env.name ?? ''), env]))
+    const existing = scope.allowed_node_keys
+    const keys = Array.isArray(existing) && existing.length ? existing : [...this.#nodesByKey.keys()]
+    const eligible = keys.filter((key) => !this.#geminiQuotaState(key, model, requestedEffort, current).exhausted)
+    if (eligible.length === keys.length) return scope
+    return { ...scope, allowed_node_keys: eligible.length ? eligible : ['__no_eligible_node__'] }
+  }
+
+  async #ensureGeminiLeaseHasQuota(initialRes, baseReq, requestedEffort, callOpts = {}) {
+    let res = initialRes
+    let req = baseReq
+    const exhaustedExcluded = new Set(Array.isArray(baseReq?.exclude_nodes) ? baseReq.exclude_nodes : [])
+    let switches = 0
+    for (;;) {
+      const key =
+        res?.selected_node?.node_key || formatNodeKey(res?.selected_node?.node_type, res?.selected_node?.node_id)
+      const quota = this.#geminiQuotaState(key, req.model, requestedEffort)
+      if (!quota.exhausted) return { res, req }
+
+      const retryAfter = quotaRetryAfter([quota]) || 60
+      exhaustedExcluded.add(key)
+
+      if (switches < MAX_GEMINI_QUOTA_SWITCHES) {
+        switches += 1
+        let nextScope = this.#applyGeminiQuotaScope(req.api_key_scope, req.model, requestedEffort)
+        if (Array.isArray(nextScope?.allowed_node_keys) && nextScope.allowed_node_keys.length > 0) {
+          const remaining = nextScope.allowed_node_keys.filter((k) => !exhaustedExcluded.has(k))
+          nextScope = {
+            ...nextScope,
+            allowed_node_keys: remaining.length ? remaining : ['__no_eligible_node__'],
+          }
+        }
+        const next_attempt = {
+          ...req,
+          attempt_no: (Number(req.attempt_no) || 1) + 1,
+          api_key_scope: nextScope,
+          exclude_nodes: [...exhaustedExcluded],
+        }
+        try {
+          res = await this.#client.switchLease(
+            {
+              release_lease_id: res.lease_id,
+              failure: {
+                http_status: 429,
+                error_class: 'quota_exhausted',
+                retry_after_sec: retryAfter,
+              },
+              next_attempt,
+            },
+            callOpts,
+          )
+          req = next_attempt
+          continue
+        } catch (err) {
+          if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+            const error = new SchedulerApiError({
+              status: 429,
+              code: 'gemini_quota_exhausted',
+              message: 'The selected account quota was exhausted while waiting for dispatch.',
+              retryAfterSec: retryAfter,
+              explain: err.explain || {
+                reason: 'quota_exhausted',
+                excluded: [{ node_key: key, reason: 'quota_exhausted' }],
+              },
+            })
+            error.retryAfter = retryAfter
+            error.upstreamReason = 'quota_exhausted'
+            throw error
+          }
+          throw err
+        }
+      }
+
+      // Quota may change while Rust is waiting for capacity. Never expose the stale
+      // lease to a caller, and release without a node-wide fault/cooldown penalty.
+      await this.releaseLease(res.lease_id, 'aborted')
+      const error = new SchedulerApiError({
+        status: 429,
+        code: 'gemini_quota_exhausted',
+        message: 'The selected account quota was exhausted while waiting for dispatch.',
+        retryAfterSec: retryAfter,
+        explain: { reason: 'quota_exhausted', excluded: [{ node_key: key, reason: 'quota_exhausted' }] },
+      })
+      error.retryAfter = retryAfter
+      error.upstreamReason = 'quota_exhausted'
+      throw error
+    }
+  }
+
+  #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
     const model = String(params.model || '').trim()
+    const dispatchModel = resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() })
     const protocol = String(params.protocol || '').trim()
-    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(model, protocol)
+    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(dispatchModel, protocol)
     const nodeTypes = params.nodeTypes || params.node_types || null
     const poolAccess = params.poolAccess || params.pool_access || null
     const apiKeyRecord = params.apiKeyRecord || params.api_key_record || null
@@ -2060,6 +3720,7 @@ export class SchedulerRuntime {
       const explicitKeys = params.allowedNodeKeys || params.allowed_node_keys || null
       const allowedNodeKeys = this.#computeAllowedNodeKeys({
         model,
+        requestedEffort: params.requestedEffort ?? params.requested_effort,
         modelFamily,
         nodeTypes,
         explicitAllowedNodeKeys: explicitKeys,
@@ -2068,6 +3729,9 @@ export class SchedulerRuntime {
         poolAccess,
         pinned: Boolean(pinNodeKey),
         gate,
+        snapshot,
+        quotaRequest: params.quotaRequest ?? params.quota_request ?? null,
+        requestRisk: params.requestRisk ?? params.request_risk ?? null,
       })
       api_key_scope = buildApiKeyScope({
         apiKeyRecord,
@@ -2082,6 +3746,16 @@ export class SchedulerRuntime {
       })
     }
 
+    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
+    const isAdminPin = isAdminDiagnostic && Boolean(pinNodeKey)
+    if (!isAdminPin) {
+      api_key_scope = this.#applyGeminiQuotaScope(
+        api_key_scope,
+        model,
+        params.requestedEffort ?? params.requested_effort,
+      )
+    }
+
     const rawRequestId = String(params.requestId ?? params.request_id ?? '').trim() || crypto.randomUUID()
     const resolvedProtocol =
       protocol ||
@@ -2092,7 +3766,6 @@ export class SchedulerRuntime {
           : modelFamily === 'gemini'
             ? 'google'
             : 'http')
-    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
     const requestId = scopeSchedulerRequestId(rawRequestId, {
       api_key_scope,
       origin_pool_id: originPoolId,
@@ -2108,6 +3781,12 @@ export class SchedulerRuntime {
     const minConfigVersion =
       Number(params.minConfigVersion ?? params.min_config_version ?? this.#configVersion ?? 0) || 0
 
+    const rawAffinity =
+      params.sessionAffinityFirst ??
+      params.session_affinity_first ??
+      this.#getRoutingConfig()?.pool?.session_affinity_first
+    const sessionAffinityFirst = rawAffinity === undefined || rawAffinity === null ? true : rawAffinity === true
+
     const req = {
       request_id: requestId,
       attempt_no: attemptNo,
@@ -2116,7 +3795,7 @@ export class SchedulerRuntime {
       origin_pool_id: originPoolId,
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
-      model,
+      model: dispatchModel,
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),
@@ -2127,6 +3806,7 @@ export class SchedulerRuntime {
       no_queue: Boolean(params.noQueue ?? params.no_queue ?? false),
       skip_session_gate: Boolean(params.skipSessionGate ?? params.skip_session_gate ?? false),
       is_admin_diagnostic: isAdminDiagnostic,
+      session_affinity_first: sessionAffinityFirst,
       pin_node_key: pinNodeKey,
       exclude_nodes: Array.isArray(params.excludeNodes ?? params.exclude_nodes)
         ? [...new Set((params.excludeNodes ?? params.exclude_nodes).map(String).filter(Boolean))]
@@ -2147,15 +3827,224 @@ export class SchedulerRuntime {
     return req
   }
 
-  #rethrowGated(err, req) {
-    if (
-      err instanceof SchedulerApiError &&
-      err.code === 'pool_exhausted' &&
-      fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])
-    ) {
-      throw fableRequiresMaxError(err.explain)
+  #dailySessionLimitError(statuses = [], explain = null, now = Date.now()) {
+    let earliestMs = null
+    let earliestIso = null
+    for (const st of statuses || []) {
+      const ms = Number(st?.reset_at_ms)
+      if (!Number.isFinite(ms) || ms <= 0) continue
+      if (earliestMs == null || ms < earliestMs) {
+        earliestMs = ms
+        earliestIso = st?.reset_at || new Date(ms).toISOString()
+      }
     }
+    const retryAfterSec = earliestMs != null ? Math.max(1, Math.ceil((earliestMs - now) / 1000)) : 60
+    const message = earliestIso
+      ? `Anthropic accounts have reached their daily new session limit; resets at ${earliestIso}`
+      : 'Anthropic accounts have reached their daily new session limit'
+    return new SchedulerApiError({
+      status: 429,
+      code: 'daily_session_limit',
+      message,
+      retryAfterSec,
+      ...(explain != null ? { explain } : {}),
+    })
+  }
+
+  #isDailySessionUnavailableOnly(statuses = []) {
+    if (!Array.isArray(statuses) || statuses.length === 0) return false
+    return statuses.every((st) => {
+      if (!st?.degraded && !st?.hydrating) return false
+      const limit = Number(st?.limit || 0)
+      const used = Number(st?.used || 0)
+      const pending = Number(st?.pending || 0)
+      return !(limit > 0 && used + pending >= limit)
+    })
+  }
+
+  #dailySessionUnavailableError(statuses = [], explain = null) {
+    const hydratingOnly = statuses.length > 0 && statuses.every((st) => st?.hydrating && !st?.degraded)
+    const code = hydratingOnly ? 'daily_session_gate_hydrating' : 'daily_session_gate_unavailable'
+    return new SchedulerApiError({
+      status: 503,
+      code,
+      message: hydratingOnly
+        ? 'Anthropic daily session gate is initializing'
+        : 'Anthropic daily session gate is temporarily unavailable',
+      retryAfterSec: 5,
+      ...(explain != null ? { explain } : {}),
+    })
+  }
+
+  #dailySessionBlockedStatusesFromExplain(explain, req, extraStatuses = [], now = Date.now()) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return []
+    if (req?.is_admin_diagnostic) {
+      return []
+    }
+    const statuses = [...(extraStatuses || [])]
+    const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
+    if (excluded) {
+      const hasOtherTempBlock = excluded.some((e) =>
+        ['node_cooldown', 'model_cooldown', 'capacity_full', 'rpm_exceeded', 'quota_exhausted'].includes(
+          String(e?.reason || ''),
+        ),
+      )
+      if (hasOtherTempBlock && statuses.length === 0) return []
+      for (const entry of excluded) {
+        if (entry?.reason !== 'new_session_blocked') continue
+        const nodeKey = String(entry?.node || entry?.node_key || '').trim()
+        if (!nodeKey.startsWith('claude_vm:')) continue
+        const vm = this.#resolveClaudeVmById(nodeKey.slice('claude_vm:'.length))
+        if (!vm) continue
+        const st = dailyGate.statusForVm(vm, now)
+        if (st?.blocked) statuses.push(st)
+      }
+      if (hasOtherTempBlock && statuses.length === extraStatuses.length) return []
+    }
+    return statuses
+  }
+
+  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now()) {
+    if (!(err instanceof SchedulerApiError)) return null
+    if (err.code !== 'pool_exhausted' && err.status !== 503) return null
+    const statuses = this.#dailySessionBlockedStatusesFromExplain(err.explain, req, extraStatuses, now)
+    if (!statuses.length) return null
+    if (this.#isDailySessionUnavailableOnly(statuses)) {
+      return this.#dailySessionUnavailableError(statuses, err.explain ?? null)
+    }
+    return this.#dailySessionLimitError(statuses, err.explain ?? null, now)
+  }
+
+  #rethrowGated(err, req, dailyRejectedStatuses = []) {
+    if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+      if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
+        throw fableRequiresMaxError(err.explain)
+      }
+      if (quotaGuardTooLargeFromExhausted(err.explain, req?.[JS_GATE])) {
+        throw quotaGuardTooLargeError(err.explain)
+      }
+    }
+    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses)
+    if (dailyErr) throw dailyErr
     throw err
+  }
+
+  async #prepareDailySessionContinuingHints(req) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return
+    const cfg = dailyGate.getConfig?.()
+    if (!cfg?.enabled) return
+    if (typeof dailyGate.whenReady === 'function') {
+      await dailyGate.whenReady().catch(() => {})
+    }
+    if (req?.is_admin_diagnostic) return
+    const sid = String(req?.session_id || '').trim()
+    if (!sid || typeof dailyGate.findCommittedAccountsForSessionAsync !== 'function') return
+    const committedAccounts = await dailyGate.findCommittedAccountsForSessionAsync(sid)
+    if (!committedAccounts?.length) return
+    const accSet = new Set(committedAccounts)
+    const keys = new Set(Array.isArray(req.continuing_node_keys) ? req.continuing_node_keys : [])
+    for (const vm of this.#candidateClaudeVms()) {
+      if (accSet.has(resolveAccountSessionKey(vm))) {
+        keys.add(formatNodeKey('claude_vm', vm.id))
+      }
+    }
+    for (const vm of this.#getVms() || []) {
+      if (!vm?.id || isCodexVm(vm)) continue
+      if (accSet.has(resolveAccountSessionKey(vm))) {
+        keys.add(formatNodeKey('claude_vm', vm.id))
+      }
+    }
+    if (keys.size) {
+      req.continuing_node_keys = [...keys]
+    }
+  }
+
+  async #guardDailySessionLease(initialRes, req, callOpts, { requestedEffort } = {}) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return { res: initialRes, req }
+    let res = initialRes
+    let activeReq = req
+    const baseRequestId = String(req?.request_id || crypto.randomUUID())
+    const raceRejectedStatuses = []
+    const maxRetries = 16
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (!shouldGateSchedulerLease(activeReq, res)) {
+        return { res, req: activeReq }
+      }
+      const nodeId = String(res?.selected_node?.node_id || '').trim()
+      const nodeKey = String(res?.selected_node?.node_key || formatNodeKey('claude_vm', nodeId)).trim()
+      const vm = nodeId ? this.#resolveClaudeVmById(nodeId) : null
+      if (!vm) return { res, req: activeReq }
+      const now = Date.now()
+      const leaseId = res.lease_id
+      const reserveArgs = {
+        vm,
+        sessionId: activeReq.session_id,
+        leaseToken: leaseId,
+        now,
+        isActive: () => this.#dailySessionLeases.has(leaseId),
+      }
+      const reserve =
+        typeof dailyGate.tryReserveNewSessionAsync === 'function'
+          ? await dailyGate.tryReserveNewSessionAsync(reserveArgs)
+          : dailyGate.tryReserveNewSession(reserveArgs)
+      if (reserve.ok) {
+        if (reserve.tracked || reserve.reserved) {
+          this.#dailySessionLeases.set(leaseId, {
+            vm,
+            nodeKey,
+            sessionId: activeReq.session_id,
+            reserved: Boolean(reserve.reserved),
+            tracked: Boolean(reserve.tracked ?? reserve.reserved),
+            shouldTrack: true,
+          })
+          this.#ensureDailySessionHeartbeat()
+        }
+        if (reserve.newlyCapped) {
+          this.#notifyDailySessionBlock(vm, nodeKey, true, now)
+        }
+        return { res, req: activeReq }
+      }
+      await this.releaseLease(leaseId, 'aborted').catch(() => {})
+      if (reserve.reason === 'daily_session_gate_unavailable' || reserve.reason === 'daily_session_gate_hydrating') {
+        throw new SchedulerApiError({
+          status: 503,
+          code: reserve.reason,
+          message:
+            reserve.reason === 'daily_session_gate_hydrating'
+              ? 'Anthropic daily session gate is initializing'
+              : 'Anthropic daily session gate is temporarily unavailable',
+          retryAfterSec: 5,
+          ...(res?.explain != null ? { explain: res.explain } : {}),
+        })
+      }
+      raceRejectedStatuses.push(reserve.status)
+      this.#notifyDailySessionBlock(vm, nodeKey, true, now)
+      if (attempt >= maxRetries) {
+        throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, now)
+      }
+      const nextExclude = [...new Set([...(activeReq.exclude_nodes || []), nodeKey])]
+      // Fresh request_id avoids Rust's (request_id, attempt_no) idempotency cache returning the aborted lease.
+      activeReq = {
+        ...activeReq,
+        request_id: `${baseRequestId}:dsg:${attempt + 1}`,
+        exclude_nodes: nextExclude,
+      }
+      Object.defineProperty(activeReq, JS_GATE, { value: req?.[JS_GATE], enumerable: false })
+      try {
+        res = await this.#client.acquire(activeReq, callOpts)
+      } catch (err) {
+        this.#rethrowGated(err, activeReq, raceRejectedStatuses)
+      }
+      if (!(activeReq.is_admin_diagnostic && activeReq.pin_node_key)) {
+        const checked = await this.#ensureGeminiLeaseHasQuota(res, activeReq, requestedEffort, callOpts)
+        res = checked.res
+        activeReq = checked.req
+      }
+    }
+    throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, Date.now())
   }
 
   #poolTimeoutsFor(poolId, opts = {}) {
@@ -2171,7 +4060,10 @@ export class SchedulerRuntime {
   }
 
   async acquireNode(params = {}, opts = {}) {
-    const req = this.#buildAcquireRequest(params)
+    const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
+    const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
+    const req = this.#buildAcquireRequest(params, { snapshot })
+    await this.#prepareDailySessionContinuingHints(req)
     const callOpts = this.#poolTimeoutsFor(req.jev_downgrade_pool_id || req.origin_pool_id, opts)
     let res
     try {
@@ -2179,11 +4071,27 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
-    return { ...res, _request: req }
+    this.invalidateLiveSnapshot()
+    let finalReq = req
+    if (!(req.is_admin_diagnostic && req.pin_node_key)) {
+      const checked = await this.#ensureGeminiLeaseHasQuota(
+        res,
+        req,
+        params.requestedEffort ?? params.requested_effort,
+        callOpts,
+      )
+      res = checked.res
+      finalReq = checked.req
+    }
+    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, {
+      requestedEffort: params.requestedEffort ?? params.requested_effort,
+    })
+    return { ...guarded.res, _request: guarded.req }
   }
 
   async switchNode(params = {}, opts = {}) {
     const release_lease_id = String(params.releaseLeaseId ?? params.release_lease_id ?? '').trim()
+    await this.#releaseTrackedDailySessionLeaseAsync(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
     const error_class =
@@ -2210,10 +4118,14 @@ export class SchedulerRuntime {
     }
 
     const rawNext = params.nextAttempt ?? params.next_attempt ?? {}
-    const next_attempt = this.#buildAcquireRequest({
+    const nextParams = {
       ...rawNext,
       attemptNo: Math.max(2, Number(rawNext.attemptNo ?? rawNext.attempt_no ?? 2) || 2),
-    })
+    }
+    const snapOrPromise = this.#getOrWarmSnapshotForRequest(nextParams)
+    const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
+    const next_attempt = this.#buildAcquireRequest(nextParams, { snapshot })
+    await this.#prepareDailySessionContinuingHints(next_attempt)
 
     const callOpts = this.#poolTimeoutsFor(next_attempt.jev_downgrade_pool_id || next_attempt.origin_pool_id, opts)
     let res
@@ -2222,7 +4134,22 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, next_attempt)
     }
-    return { ...res, _request: next_attempt }
+    this.invalidateLiveSnapshot()
+    let finalNextAttempt = next_attempt
+    if (!(next_attempt.is_admin_diagnostic && next_attempt.pin_node_key)) {
+      const checked = await this.#ensureGeminiLeaseHasQuota(
+        res,
+        next_attempt,
+        rawNext.requestedEffort ?? rawNext.requested_effort,
+        callOpts,
+      )
+      res = checked.res
+      finalNextAttempt = checked.req
+    }
+    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, {
+      requestedEffort: rawNext.requestedEffort ?? rawNext.requested_effort,
+    })
+    return { ...guarded.res, _request: guarded.req }
   }
 
   switchLease(params = {}, opts = {}) {
@@ -2232,7 +4159,59 @@ export class SchedulerRuntime {
   async commitLease(leaseId, opts = {}) {
     const id = typeof leaseId === 'string' ? leaseId.trim() : String(leaseId?.lease_id || '').trim()
     if (!id) return { ok: true, committed: false, already_committed: false, lease_found: false }
-    return this.#client.commit(id, opts)
+    this.invalidateLiveSnapshot()
+    // Claim the daily-session reservation BEFORE awaiting IPC so a fast streaming
+    // finish cannot race releaseLease() ahead of commitReservationAsync().
+    const entry = this.#dailySessionLeases.get(id) || null
+    if (entry) {
+      this.#dailySessionLeases.delete(id)
+      if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
+    }
+    let commitRes
+    try {
+      commitRes = await this.#client.commit(id, opts)
+    } catch (err) {
+      if (entry && (entry.tracked || entry.reserved)) {
+        const dailyGate = this.#resolveDailySessionGate()
+        if (dailyGate) {
+          const now = Date.now()
+          try {
+            const rel =
+              typeof dailyGate.releaseReservationAsync === 'function'
+                ? await dailyGate.releaseReservationAsync(id, now)
+                : dailyGate.releaseReservation(id, now)
+            if (rel?.uncapped) {
+              this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
+            }
+          } catch {}
+        }
+      }
+      throw err
+    }
+    if (entry) {
+      const dailyGate = this.#resolveDailySessionGate()
+      if (dailyGate && entry.shouldTrack) {
+        const now = Date.now()
+        try {
+          const committed =
+            typeof dailyGate.commitReservationAsync === 'function'
+              ? await dailyGate.commitReservationAsync(id, {
+                  vm: entry.vm,
+                  sessionId: entry.sessionId,
+                  now,
+                })
+              : dailyGate.commitReservation(id, {
+                  vm: entry.vm,
+                  sessionId: entry.sessionId,
+                  now,
+                })
+          if (committed?.newlyCapped) {
+            this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, true, now)
+          }
+        } catch {}
+      }
+    }
+    return commitRes
   }
 
   async releaseLease(leaseIdOrPayload, outcomeOrPayload = {}, maybeOpts = {}) {
@@ -2276,8 +4255,10 @@ export class SchedulerRuntime {
     const retryAfter = raw.retry_after_sec ?? raw.retryAfterSec
     const ttftMs = raw.ttft_ms ?? raw.ttftMs
     const tokensUsed = raw.tokens_used ?? raw.tokensUsed
+    const leaseIdToRelease = String(raw.lease_id).trim()
+    await this.#releaseTrackedDailySessionLeaseAsync(leaseIdToRelease)
     const payload = {
-      lease_id: String(raw.lease_id).trim(),
+      lease_id: leaseIdToRelease,
       outcome,
       ...(parsedStatus != null ? { http_status: parsedStatus } : {}),
       ...(errorClass ? { error_class: errorClass } : {}),
@@ -2294,24 +4275,40 @@ export class SchedulerRuntime {
         : {}),
       ...(raw.quota_headers || raw.quotaHeaders ? { quota_headers: raw.quota_headers || raw.quotaHeaders } : {}),
     }
+    this.invalidateLiveSnapshot()
     return this.#client.release(payload, opts)
   }
 
   async explainDispatch(params = {}, opts = {}) {
-    const req = this.#buildAcquireRequest(params)
+    const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
+    const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
+    const req = this.#buildAcquireRequest(params, { snapshot })
+    await this.#prepareDailySessionContinuingHints(req)
     let res
     try {
       res = await this.#client.explain(req, opts)
     } catch (err) {
       this.#rethrowGated(err, req)
     }
-    if (
-      res &&
-      res.ok === false &&
-      res.error_code === 'pool_exhausted' &&
-      fableRequiresMaxFromExhausted(res.explain, req[JS_GATE])
-    ) {
-      return { ...res, error_code: 'fable_requires_max' }
+    if (res && res.ok === false && res.error_code === 'pool_exhausted') {
+      if (fableRequiresMaxFromExhausted(res.explain, req[JS_GATE])) {
+        return { ...res, error_code: 'fable_requires_max' }
+      }
+      if (quotaGuardTooLargeFromExhausted(res.explain, req[JS_GATE])) {
+        return { ...res, error_code: 'quota_guard_request_too_large' }
+      }
+      const dailyStatuses = this.#dailySessionBlockedStatusesFromExplain(res.explain, req)
+      if (dailyStatuses.length) {
+        const dailyErr = this.#isDailySessionUnavailableOnly(dailyStatuses)
+          ? this.#dailySessionUnavailableError(dailyStatuses, res.explain ?? null)
+          : this.#dailySessionLimitError(dailyStatuses, res.explain ?? null)
+        return {
+          ...res,
+          error_code: dailyErr.code,
+          retry_after_sec: dailyErr.retryAfterSec,
+          message: dailyErr.message,
+        }
+      }
     }
     return res
   }
@@ -2320,31 +4317,87 @@ export class SchedulerRuntime {
     return this.explainDispatch(params, opts)
   }
 
+  async refreshActiveNodePenaltiesAsync(nowMs = Date.now(), { forceRefresh = false } = {}) {
+    this.#activePenaltiesObserved = true
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (!pgPool || typeof pgPool.query !== 'function') return null
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+    const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+    if (!forceRefresh && this.#activePenaltiesCache && now - this.#activePenaltiesCache.loadedAt < ttlMs) {
+      return this.#activePenaltiesCache.rows
+    }
+    if (this.#activePenaltiesInflight) return this.#activePenaltiesInflight
+    let promise
+    promise = (async () => {
+      try {
+        const res = await pgPool.query(
+          `SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+           FROM scheduler_node_penalties
+           WHERE cooldown_until_ms > $1`,
+          [now],
+        )
+        const rows = Array.isArray(res?.rows) ? res.rows : []
+        this.#activePenaltiesCache = { rows, loadedAt: Date.now() }
+        return rows
+      } catch (err) {
+        this.#onError?.(err, { phase: 'active_node_penalties_pg' })
+        return this.#activePenaltiesCache?.rows || []
+      } finally {
+        if (this.#activePenaltiesInflight === promise) this.#activePenaltiesInflight = null
+      }
+    })()
+    this.#activePenaltiesInflight = promise
+    return promise
+  }
+
   /**
-   * Active node-level cooldowns (`node_cooldown`) of Claude slots, keyed by vm id.
+   * Active node-level cooldowns (`node_cooldown`) of VM slots (`claude_vm` and `codex_vm`),
+   * keyed by vm id.
    *
    * Rust owns the cooldown and persists it to `scheduler_node_penalties`; the panel
    * reads that table instead of asking the daemon, so a slot the scheduler excludes
-   * stops showing as available. Model-scoped and permanent penalties are skipped:
-   * the former are per-model gates, the latter are not a timed cooldown. Read-only.
+   * stops showing as available. In PostgreSQL mode this serves from a short-TTL L1
+   * cache refreshed asynchronously via `pgPool` (zero main-thread `Atomics.wait`).
+   * Model-scoped and permanent penalties are skipped. Read-only.
    */
-  activeNodePenalties(nowMs = Date.now()) {
+  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm'] } = {}) {
     const out = new Map()
+    const allowed = new Set(Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm'])
+    const collectRows = (rows) => {
+      for (const row of rows || []) {
+        if (!allowed.has(row.node_type) || (row.model_scope || '*') !== '*') continue
+        const until = Number(row.cooldown_until_ms) || 0
+        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        const id = String(row.node_id)
+        if (out.get(id)?.until >= until) continue
+        out.set(id, {
+          until,
+          reason: row.reason || 'cooldown',
+          ladder_step: Number(row.ladder_step) || 0,
+          node_type: row.node_type,
+        })
+      }
+    }
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (cache) collectRows(cache.rows)
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(nowMs).catch(() => {})
+      }
+      return out
+    }
     if (!db) return out
     try {
       if (this.#penaltyRepoDb !== db) {
         this.#penaltyRepo = new SchedulerPoolsRepo(db)
         this.#penaltyRepoDb = db
       }
-      for (const row of this.#penaltyRepo.listActiveNodePenalties(nowMs)) {
-        if (row.node_type !== 'claude_vm' || (row.model_scope || '*') !== '*') continue
-        const until = Number(row.cooldown_until_ms) || 0
-        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
-        const id = String(row.node_id)
-        if (out.get(id)?.until >= until) continue
-        out.set(id, { until, reason: row.reason || 'cooldown', ladder_step: Number(row.ladder_step) || 0 })
-      }
+      collectRows(this.#penaltyRepo.listActiveNodePenalties(nowMs))
     } catch (err) {
       this.#onError?.(err, { phase: 'active_node_penalties' })
     }
@@ -2356,11 +4409,30 @@ export class SchedulerRuntime {
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
     const rustRes = await this.#client.unrestNode(payload, opts)
+    this.invalidateLiveSnapshot()
     let dbCleared = 0
     if (opts.clearDbPenalties !== false && !this.isStandby) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
-      if (parsed && db) {
+      const pgPool = this.#resolvePgPool(db)
+      if (parsed && pgPool && typeof pgPool.query === 'function') {
+        try {
+          const res = modelScope
+            ? await pgPool.query(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                [parsed.node_type, parsed.node_id, String(modelScope)],
+              )
+            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                parsed.node_type,
+                parsed.node_id,
+              ])
+          dbCleared = Number(res?.rowCount) || 0
+          this.#activePenaltiesCache = null
+          void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
+        } catch (err) {
+          this.#onError?.(err, { phase: 'unrest_db_clear', nodeKey: key })
+        }
+      } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
           if (modelScope) {
@@ -2409,8 +4481,87 @@ export class SchedulerRuntime {
     return { ok: true, bindings, total: bindings.length }
   }
 
+  hasLiveStickyForNode(nodeKey, now = Date.now()) {
+    const want = String(nodeKey || '').trim()
+    if (!want) return false
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      const expiresAt = Number(b?.expires_at_ms || 0)
+      if (expiresAt <= now) {
+        this.#liveStickyBindings.delete(k)
+        continue
+      }
+      const key = b.node_key || formatNodeKey(b.node_type, b.node_id)
+      if (key === want) return true
+    }
+    return false
+  }
+
+  async stickyStats({ includeSessions = false, routingConfig = null, limit = 1000 } = {}) {
+    const now = Date.now()
+    const queryLimit = includeSessions ? Number(limit) || 1000 : Math.max(Number(limit) || 1000, 10_000)
+    let bindings
+    try {
+      const res = await this.querySticky({ limit: queryLimit })
+      bindings = Array.isArray(res?.bindings) ? res.bindings : []
+      if (bindings.length < queryLimit) {
+        this.#liveStickyBindings.clear()
+        for (const b of bindings) {
+          if (Number(b?.expires_at_ms || 0) > now) {
+            this.#liveStickyBindings.set(this.#stickyMapKey(b), {
+              ...b,
+              node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            })
+          }
+        }
+      }
+    } catch {
+      bindings = [...this.#liveStickyBindings.values()]
+    }
+    const sessions = {}
+    let activeSessions = 0
+    let activeMachines = 0
+    let totalHits = 0
+    for (const b of bindings) {
+      if (Number(b?.expires_at_ms || 0) <= now) continue
+      totalHits += Number(b.hits) || 0
+      if (b.scope_kind === 'machine') {
+        activeMachines += 1
+        continue
+      }
+      if (b.scope_kind === 'session') {
+        activeSessions += 1
+        if (includeSessions) {
+          const key = `${b.model_family || 'default'}:${b.identity_id}`
+          sessions[key] = {
+            vm_id: b.node_id,
+            node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            pool_id: b.pool_id,
+            model_family: b.model_family,
+            bound_at: b.bound_at_ms,
+            last_seen: b.last_seen_ms,
+            expires_at: b.expires_at_ms,
+            hits: b.hits,
+            generation: b.generation,
+            stood_in: Boolean(b.stood_in),
+          }
+        }
+      }
+    }
+    return {
+      enabled: routingConfig?.sticky?.enabled !== false,
+      mode: routingConfig?.sticky?.mode || 'conversation',
+      source: 'rust_scheduler',
+      active_sessions: activeSessions,
+      active_machines: activeMachines,
+      total_hits: totalHits,
+      sessions,
+    }
+  }
+
   async deleteSticky(filter = {}, opts = {}) {
-    const rustFilter = {}
+    const recordReset = opts.recordReset !== false && filter?.record_reset !== false && filter?.recordReset !== false
+    const clearReplay = opts.clearReplay !== false
+    const rustFilter = { record_reset: recordReset }
     if (filter.pool_id) rustFilter.pool_id = String(filter.pool_id)
     if (filter.scope_kind) rustFilter.scope_kind = String(filter.scope_kind)
     if (filter.model_family) rustFilter.model_family = String(filter.model_family)
@@ -2421,11 +4572,14 @@ export class SchedulerRuntime {
     if (nodeKey) rustFilter.node_key = String(nodeKey)
 
     let rustDeleted = 0
+    const resetWatermarks = []
     if (filter.identity_id && !filter.scope_kind) {
       const id = String(filter.identity_id)
       const r1 = await this.#client.deleteSticky({ ...rustFilter, scope_kind: 'machine', machine_id: id }, opts)
       const r2 = await this.#client.deleteSticky({ ...rustFilter, scope_kind: 'session', session_id: id }, opts)
       rustDeleted = (Number(r1?.deleted) || 0) + (Number(r2?.deleted) || 0)
+      if (Array.isArray(r1?.reset_watermarks)) resetWatermarks.push(...r1.reset_watermarks)
+      if (Array.isArray(r2?.reset_watermarks)) resetWatermarks.push(...r2.reset_watermarks)
     } else {
       if (filter.identity_id) {
         if (filter.scope_kind === 'machine') rustFilter.machine_id = String(filter.identity_id)
@@ -2433,35 +4587,74 @@ export class SchedulerRuntime {
       }
       const rustRes = await this.#client.deleteSticky(rustFilter, opts)
       rustDeleted = Number(rustRes?.deleted) || 0
+      if (Array.isArray(rustRes?.reset_watermarks)) resetWatermarks.push(...rustRes.reset_watermarks)
     }
+    this.invalidateLiveSnapshot()
 
     let dbDeleted = 0
     if (opts.clearDb !== false && !this.isStandby) {
       const db = this.#resolveDb()
-      if (db) {
+      const pgPool = this.#resolvePgPool(db)
+      const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
+      const deleteParams = {
+        pool_id: filter.pool_id || null,
+        scope_kind: filter.scope_kind || null,
+        model_family: filter.model_family || null,
+        identity_id: filter.identity_id || null,
+        machine_id: filter.machine_id || null,
+        session_id: filter.session_id || null,
+        node_type: filter.node_type || parsedNode?.node_type || null,
+        node_id: filter.node_id || parsedNode?.node_id || null,
+        allowAll: Boolean(filter.allowAll || filter.all),
+      }
+      if (pgPool && typeof pgPool.query === 'function') {
         try {
-          const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
+          dbDeleted = await deleteStickyBindingsPgAsync(pgPool, deleteParams)
+          if (recordReset && resetWatermarks.length) {
+            await saveResetWatermarksPgAsync(pgPool, resetWatermarks)
+          }
+        } catch (err) {
+          this.#onError?.(err, { phase: 'delete_sticky_db' })
+        }
+      } else if (db) {
+        try {
           const repo = new SchedulerPoolsRepo(db)
-          dbDeleted = repo.deleteStickyBindings({
-            pool_id: filter.pool_id || null,
-            scope_kind: filter.scope_kind || null,
-            model_family: filter.model_family || null,
-            identity_id: filter.identity_id || null,
-            machine_id: filter.machine_id || null,
-            session_id: filter.session_id || null,
-            node_type: filter.node_type || parsedNode?.node_type || null,
-            node_id: filter.node_id || parsedNode?.node_id || null,
-            allowAll: Boolean(filter.allowAll || filter.all),
-          })
+          dbDeleted = repo.deleteStickyBindings(deleteParams)
+          if (recordReset && resetWatermarks.length) {
+            saveResetWatermarksSqlite(db, resetWatermarks)
+          }
         } catch (err) {
           this.#onError?.(err, { phase: 'delete_sticky_db' })
         }
       }
     }
 
+    const removedSessionIds = this.#pruneStickyCache(filter)
+    const deleted = Math.max(rustDeleted, dbDeleted)
+
+    if (
+      clearReplay &&
+      this.#stickyCleanupHooks.size > 0 &&
+      (deleted > 0 || filter.session_id || filter.allowAll || filter.all)
+    ) {
+      for (const hook of this.#stickyCleanupHooks) {
+        try {
+          hook({ filter, nodeKey, deleted, rustDeleted, dbDeleted, sessionIds: removedSessionIds, recordReset })
+        } catch {}
+      }
+    }
+
+    if (opts.resetSlotKernel && typeof this.#resetSlotKernel === 'function') {
+      try {
+        await this.#resetSlotKernel({ filter, nodeKey, deleted, sessionIds: removedSessionIds, recordReset })
+      } catch (err) {
+        this.#onError?.(err, { phase: 'delete_sticky_slot_reset' })
+      }
+    }
+
     return {
       ok: true,
-      deleted: Math.max(rustDeleted, dbDeleted),
+      deleted,
       rust_deleted: rustDeleted,
       db_deleted: dbDeleted,
     }

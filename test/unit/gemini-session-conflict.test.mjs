@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
@@ -12,7 +14,7 @@ const OAUTH_ENV = {
   auth_state: 'authorized',
   auth_method: 'oauth',
   models_discovered: true,
-  models: ['gemini-3-pro'],
+  models: ['gemini-4-neon'],
   capabilities: [...NATIVE_TUI_CAPABILITIES],
 }
 
@@ -183,8 +185,8 @@ test('mapCragWorkerError maps tool_continuation_aborted to gemini_session_confli
   assert.equal(mapped.upstreamStatus, 409)
 })
 
-test('gemini_session_conflict does not increment unit circuit failures', async () => {
-  const { pool, accountId, calls } = makeCircuitPool()
+test('gemini_session_conflict recovers on the same account without touching the JS unit circuit', async () => {
+  const { pool, calls } = makeCircuitPool()
   const inferCalls = []
   let attempt = 0
 
@@ -201,7 +203,7 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
   })
 
   const turn = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'continue after tool' }] }] },
     stickyKey: 'key:test:session-409',
     apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
@@ -209,10 +211,42 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
 
   assert.equal(turn.text, 'recovered marker')
   assert.equal(inferCalls.length, 2)
+  // Gemini no longer drives the JS unit circuit (#2461); the conflict is retried on the same account and nothing is recorded there.
   assert.deepEqual(calls.failure, [])
-  assert.equal(calls.probe.length, 1)
-  assert.equal(calls.probe[0], accountId)
+  assert.deepEqual(calls.probe, [])
+  assert.deepEqual(calls.success, [])
   assert.equal(turn.attempt_count, 2)
+})
+
+test('converted SSE preserves nested retry controls and their precedence', async () => {
+  for (const controls of [
+    { error: { details: { retryable: false, failoverable: false } } },
+    { details: { retryable: false, failoverable: false } },
+    { retryable: false, failoverable: false, error: { retryable: true, failoverable: true } },
+    { error: { retryable: false, failoverable: false, details: { retryable: true, failoverable: true } } },
+  ]) {
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-flags-b' }], async (_op, payload) => {
+        seen.push(payload.id)
+        if (seen.length > 1) return sseOk('unexpected replay')
+        const body = {
+          ...controls,
+          status: 502,
+          error: { code: 'acp_process_failed', message: 'failed', ...controls.error },
+        }
+        const response = Readable.from([`event: error\ndata: ${JSON.stringify(body)}\n\n`])
+        response.statusCode = 200
+        response.headers = { 'content-type': 'text/event-stream' }
+        return response
+      }),
+    })
+    await assert.rejects(
+      () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'nested-no-replay' }),
+      (err) => err.code === 'gemini_inference_invalid_output' && err.retryable === false && err.failoverable === false,
+    )
+    assert.deepEqual(seen, [OAUTH_ENV.id])
+  }
 })
 
 test('gemini_session_conflict retries on same account with fresh conversation_id, without account switch', async () => {
@@ -233,7 +267,7 @@ test('gemini_session_conflict retries on same account with fresh conversation_id
 
   const sticky = 'key:test:paired-1837'
   const turn = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'print marker' }] }] },
     stickyKey: sticky,
     apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
@@ -269,14 +303,14 @@ test('gemini_session_conflict on tool continuation retries with new conv (mas=3)
   const userBody = { contents: [{ role: 'user', parts: [{ text: 'after tool' }] }] }
 
   await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'emit tool' }] }] },
     stickyKey: 'key:test:tool-cont-mas3',
     apiKeyRecord: apiKey,
   })
 
   const turn = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: userBody,
     stickyKey: 'key:test:tool-cont-mas3',
     continuationCallIds: [TOOL_CONT_CALL],
@@ -316,7 +350,7 @@ test('gemini_session_conflict on tool continuation clears binding when mas=0', a
   const userBody = { contents: [{ role: 'user', parts: [{ text: 'after tool' }] }] }
 
   await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'emit tool' }] }] },
     stickyKey: 'key:test:tool-cont-mas0',
     apiKeyRecord: apiKey,
@@ -324,7 +358,7 @@ test('gemini_session_conflict on tool continuation clears binding when mas=0', a
 
   try {
     await scheduler.stream({
-      model: 'gemini-3-pro',
+      model: 'gemini-4-neon',
       geminiBody: userBody,
       stickyKey: 'key:test:tool-cont-mas0',
       continuationCallIds: [TOOL_CONT_CALL],
@@ -338,7 +372,7 @@ test('gemini_session_conflict on tool continuation clears binding when mas=0', a
   assert.equal(inferCalls[1].convId, TOOL_CONT_CONV)
 
   const third = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: userBody,
     stickyKey: 'key:test:tool-cont-mas0',
     continuationCallIds: [TOOL_CONT_CALL],
@@ -376,7 +410,7 @@ test('gemini_session_conflict clears sticky when max_account_switches is 0 (no r
   const body = { contents: [{ role: 'user', parts: [{ text: 'x' }] }] }
 
   const first = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: body,
     stickyKey: sticky,
     apiKeyRecord: apiKey,
@@ -387,7 +421,7 @@ test('gemini_session_conflict clears sticky when max_account_switches is 0 (no r
 
   try {
     await scheduler.stream({
-      model: 'gemini-3-pro',
+      model: 'gemini-4-neon',
       geminiBody: body,
       stickyKey: sticky,
       apiKeyRecord: apiKey,
@@ -400,13 +434,33 @@ test('gemini_session_conflict clears sticky when max_account_switches is 0 (no r
   assert.equal(inferCalls[1].convId, boundConv)
 
   const third = await scheduler.stream({
-    model: 'gemini-3-pro',
+    model: 'gemini-4-neon',
     geminiBody: body,
     stickyKey: sticky,
     apiKeyRecord: apiKey,
   })
   assert.equal(third.text, 'after clear')
   assert.notEqual(inferCalls[2].convId, boundConv, 'sticky clear must drop bound conversation after session conflict')
+})
+
+test('an explicit non-retryable session conflict is not replayed on the same account', async () => {
+  const inferCalls = []
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      inferCalls.push(payload)
+      return jsonInferError(409, {
+        code: 'tool_continuation_aborted',
+        message: 'do not replay this turn',
+        retryable: false,
+        failoverable: false,
+      })
+    }),
+  })
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'no-conflict-replay' }),
+    (err) => err.code === 'gemini_session_conflict' && err.retryable === false,
+  )
+  assert.equal(inferCalls.length, 1, 'retryable:false must also disable the special conflict recovery')
 })
 
 test('gemini_session_conflict is only retried once (no infinite retry)', async () => {
@@ -421,7 +475,7 @@ test('gemini_session_conflict is only retried once (no infinite retry)', async (
 
   try {
     await scheduler.stream({
-      model: 'gemini-3-pro',
+      model: 'gemini-4-neon',
       geminiBody: { contents: [{ role: 'user', parts: [{ text: 'fail twice' }] }] },
       stickyKey: 'key:test:no-infinite',
       apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
@@ -434,4 +488,337 @@ test('gemini_session_conflict is only retried once (no infinite retry)', async (
   }
   assert.equal(inferCalls.length, 2)
   assert.equal(inferCalls[0], inferCalls[1])
+})
+
+test('real host resident/shard error envelopes stop replay and invalidate damaged conversations', async () => {
+  const fixtures = JSON.parse(
+    execFileSync(
+      'python3',
+      ['-B', fileURLToPath(new URL('../fixtures/gemini-host-error-envelope.py', import.meta.url))],
+      { encoding: 'utf8' },
+    ),
+  )
+  for (const { mode, status, body, stream } of fixtures.flatMap((item) => [item, { ...item, stream: true }])) {
+    assert.equal(status, 502, mode)
+    assert.equal(body.worker_code, 'partial_output_nonretryable', mode)
+    assert.equal(body.retryable, false, mode)
+    assert.equal(body.failoverable, false, mode)
+    assert.equal(body.upstream_status, 409, mode)
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-host-error-b' }], async (_op, payload) => {
+        seen.push(payload.body?.conversation_id)
+        if (seen.length !== 2) return sseOk('ok')
+        if (!stream) return jsonInferError(status, body)
+        const response = Readable.from([`event: error\ndata: ${JSON.stringify({ error: body })}\n\n`])
+        response.statusCode = 200
+        response.headers = { 'content-type': 'text/event-stream' }
+        return response
+      }),
+    })
+    const params = { model: 'gemini-4-neon', text: 'continue', stickyKey: `host-${mode}` }
+    await scheduler.complete(params)
+    await assert.rejects(
+      () => scheduler.complete(params),
+      (err) =>
+        err.code === 'gemini_inference_invalid_output' &&
+        err.workerCode === 'partial_output_nonretryable' &&
+        err.attemptCount === 1,
+    )
+    assert.equal(seen.length, 2, mode)
+    await scheduler.complete(params)
+    assert.notEqual(seen[2], seen[0], `${mode}: caller retry must not reuse the damaged binding`)
+  }
+})
+
+test('Step 2: partial_output_nonretryable maps to non-retryable 502 without _r1 auto-retry while invalidating damaged session binding', async () => {
+  const mapped = mapCragWorkerError(409, {
+    code: 'partial_output_nonretryable',
+    error: 'partial tool side effect emitted before abort',
+  })
+  assert.equal(mapped.status, 502)
+  assert.equal(mapped.code, 'gemini_inference_invalid_output')
+  assert.equal(mapped.workerCode, 'partial_output_nonretryable')
+  assert.equal(mapped.retryable, false)
+  assert.equal(mapped.failoverable, false)
+
+  const seenConvs = []
+  let callNo = 0
+  const { pool, calls } = makeCircuitPool()
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-oauth-2' }], async (_op, payload) => {
+      seenConvs.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      callNo += 1
+      if (callNo === 1) return sseOk('turn 1 ok')
+      if (callNo === 2) {
+        return jsonInferError(409, {
+          code: 'partial_output_nonretryable',
+          error: 'partial output already emitted',
+        })
+      }
+      return sseOk('turn 3 fresh conv')
+    }),
+    poolScheduler: pool,
+  })
+  const apiKey = { id: 'key-partial', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const sticky = 'key:partial:sticky'
+
+  await scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey })
+  assert.equal(seenConvs.length, 1)
+  const firstConv = seenConvs[0].convId
+  assert.ok(firstConv)
+
+  await assert.rejects(
+    () => scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey }),
+    (err) => err?.status === 502 && err?.code === 'gemini_inference_invalid_output' && err?.attemptCount === 1,
+  )
+  // Must NOT auto-retry with _r1 or switch to env-oauth-2, and must NOT increment unitCircuit
+  assert.equal(seenConvs.length, 2)
+  assert.equal(calls.failure.length, 0)
+
+  // Subsequent caller retry gets a fresh conversation_id (damaged binding was invalidated)
+  await scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey })
+  assert.equal(seenConvs.length, 3)
+  assert.notEqual(seenConvs[2].convId, firstConv)
+})
+
+test('Step 2: 1800s rolling conversation memory TTL refresh + true LRU eviction without Map.clear()', async () => {
+  let nowMs = 1_700_000_000_000
+  let conflictNext = false
+  const scheduler = createGeminiScheduler({
+    now: () => nowMs,
+    ...hostStub([OAUTH_ENV], async () => {
+      if (conflictNext) {
+        conflictNext = false
+        return jsonInferError(409, { code: 'session_conflict', error: 'concurrent turn' })
+      }
+      return sseOk('ok')
+    }),
+  })
+  const apiKey = { id: 'key-lru', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
+
+  const sendTurn = (stickyKey) =>
+    scheduler.stream({
+      model: 'gemini-4-neon',
+      geminiBody: body,
+      conversationId: stickyKey,
+      stickyKey,
+      apiKeyRecord: apiKey,
+    })
+
+  const rotateToR1 = async (stickyKey) => {
+    conflictNext = true
+    const res = await sendTurn(stickyKey)
+    assert.match(res.conversation_id, /^cs_[a-f0-9]{24}_r1$/, `${stickyKey} must rotate to _r1`)
+    return {
+      r1Conv: res.conversation_id,
+      baseConv: res.conversation_id.replace(/_r1$/, ''),
+    }
+  }
+
+  // 1. Rolling 1800s TTL: hit at +1200s extends life past +2400s (retains _r1); idle >1800s expires back to base cs_<24hex>
+  const expiryCheck = await rotateToR1('sticky-expiry-check')
+
+  nowMs += 1200 * 1000 // +20m (< 30m): hits & refreshes expiresAt to +30m from now
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.r1Conv)
+
+  nowMs += 1200 * 1000 // +40m from start, +20m from last hit: MUST still remember _r1 thanks to rolling refresh!
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.r1Conv)
+
+  nowMs += 1801 * 1000 // +30m 1s idle (> 1800s): outboundConversationMemory entry expires -> falls back to base cs_<24hex>
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.baseConv)
+
+  // Clear sticky-expiry-check by advancing past 1800s so LRU test starts from clean 0 active entries
+  nowMs += 1801 * 1000
+
+  // 2. Fill outboundConversationMemory to CONV_MEMORY_MAX (4096) with rotated _r1 sentinels:
+  //    [sticky-rolling(_r1), sticky-fill-0(_r1), sticky-fill-1(_r1), sticky-fill-2 .. sticky-fill-4094(_r1)]
+  const rRolling = await rotateToR1('sticky-rolling')
+  const rFill0 = await rotateToR1('sticky-fill-0')
+  const rFill1 = await rotateToR1('sticky-fill-1')
+  for (let i = 2; i < 4094; i += 1) {
+    await sendTurn(`sticky-fill-${i}`)
+  }
+  const rFill4094 = await rotateToR1('sticky-fill-4094')
+
+  // Touch sticky-rolling and sticky-fill-0 so they move to MRU tail and sticky-fill-1 becomes the exact LRU head victim
+  assert.equal((await sendTurn('sticky-rolling')).conversation_id, rRolling.r1Conv)
+  assert.equal((await sendTurn('sticky-fill-0')).conversation_id, rFill0.r1Conv)
+
+  // Insert 4097th distinct sticky key -> sweeps expired (none) and evicts ONLY sticky-fill-1 (NOT Map.clear()!)
+  await sendTurn('sticky-overflow-new')
+
+  // Surviving entries MUST still carry _r1 (if Map.clear() ran, all 3 would drop _r1 and FAIL!)
+  assert.equal((await sendTurn('sticky-rolling')).conversation_id, rRolling.r1Conv, 'MRU sticky-rolling must keep _r1')
+  assert.equal((await sendTurn('sticky-fill-0')).conversation_id, rFill0.r1Conv, 'MRU sticky-fill-0 must keep _r1')
+  assert.equal(
+    (await sendTurn('sticky-fill-4094')).conversation_id,
+    rFill4094.r1Conv,
+    'recent sticky-fill-4094 must keep _r1',
+  )
+
+  // Meanwhile, the exact LRU oldest untouched entry sticky-fill-1 MUST have been evicted back to bare cs_<24hex>
+  assert.equal(
+    (await sendTurn('sticky-fill-1')).conversation_id,
+    rFill1.baseConv,
+    'LRU victim sticky-fill-1 must be evicted and fall back to base cs_<24hex>',
+  )
+})
+
+test('long 128-char requestId preserves distinct _a2 suffix on session_retry and terminal 409 reports request_protocol without node cooldown', async () => {
+  const seenRequestIds = []
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, body) {
+      releasedLeases.push({ leaseId, ...(body || {}) })
+    },
+  }
+
+  let attempt = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      seenRequestIds.push(payload.request_id)
+      attempt += 1
+      if (attempt === 1) {
+        return jsonInferError(409, {
+          code: 'duplicate_request',
+          error: 'request_id already active or submitted on this account',
+        })
+      }
+      return sseOk('dedup-recovered')
+    }),
+    schedulerRuntime: runtime,
+  })
+
+  const maxLenReqId = `req_${'x'.repeat(124)}`
+  assert.equal(maxLenReqId.length, 128)
+  const okTurn = await scheduler.stream({
+    model: 'gemini-4-neon',
+    requestId: maxLenReqId,
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    stickyKey: 'key:test:long-req-id',
+    apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+  })
+  assert.equal(okTurn.text, 'dedup-recovered')
+  assert.equal(seenRequestIds.length, 2)
+  assert.ok(seenRequestIds[0].length <= 128)
+  assert.ok(seenRequestIds[1].length <= 128)
+  assert.notEqual(seenRequestIds[0], maxLenReqId)
+  assert.ok(seenRequestIds[1].endsWith('_a2'), `expected _a2 suffix on retry request_id, got ${seenRequestIds[1]}`)
+  assert.equal(seenRequestIds[1], `${seenRequestIds[0]}_a2`)
+  assert.notEqual(seenRequestIds[1], seenRequestIds[0])
+
+  // Even when a session_conflict is wrapped with HTTP 502 and retryable=false, lease release reports request_protocol (never server5xx).
+  releasedLeases.length = 0
+  const wrappedScheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () =>
+      jsonInferError(502, {
+        code: 'session_conflict',
+        error: 'session busy',
+        retryable: false,
+        failoverable: false,
+      }),
+    ),
+    schedulerRuntime: runtime,
+  })
+  await assert.rejects(
+    () =>
+      wrappedScheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        stickyKey: 'key:test:wrapped-conflict',
+        apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+      }),
+    (err) => err?.code === 'gemini_session_conflict',
+  )
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+})
+
+test('post-commit partial_output_nonretryable stops without retry/failover/permanent_ban and invalidates damaged session binding', async () => {
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, payload) {
+      releasedLeases.push(payload)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const seenConvs = []
+  let callNo = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-oauth-2' }], async (_op, payload) => {
+      seenConvs.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      callNo += 1
+      if (callNo === 1) {
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(
+            `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'partial visible chunk' }] } }] })}\n\n`,
+          )
+          stream.push(
+            `event: error\ndata: ${JSON.stringify({
+              code: 'partial_output_nonretryable',
+              error: 'native stream idle timed out',
+              retryable: false,
+              failoverable: false,
+            })}\n\n`,
+          )
+          stream.push(null)
+        })
+        return stream
+      }
+      return sseOk('fresh-after-partial-idle')
+    }),
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+  })
+  const apiKey = { id: 'key-post-commit-partial', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const sticky = 'key:post-commit-partial:sticky'
+  let emittedChunks = 0
+
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: body,
+        stickyKey: sticky,
+        apiKeyRecord: apiKey,
+        onEvent: (ev) => {
+          if (ev?.kind === 'text') {
+            emittedChunks += 1
+            return true
+          }
+          return emittedChunks > 0
+        },
+      }),
+    (err) =>
+      err?.status === 502 &&
+      err?.code === 'gemini_inference_invalid_output' &&
+      err?.workerCode === 'partial_output_nonretryable' &&
+      err?.attemptCount === 1,
+  )
+  assert.equal(emittedChunks, 1, 'downstream must have committed before partial_output_nonretryable')
+  assert.equal(seenConvs.length, 1, 'post-commit partial_output_nonretryable must not retry or failover')
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+
+  // Next caller request rotates onto a clean conversation_id instead of reusing the damaged binding.
+  const recovered = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: body,
+    stickyKey: sticky,
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(recovered.text, 'fresh-after-partial-idle')
+  assert.equal(seenConvs.length, 2)
+  assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
 })

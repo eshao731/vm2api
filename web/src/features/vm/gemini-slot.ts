@@ -29,11 +29,18 @@ function pickTightestWindow(
   entries: ReadonlyArray<{
     remaining_fraction: number | null
     reset_at?: string | null
-  }>
+  }>,
+  now: number
 ): GeminiWindowPick {
+  // Reset windows no longer describe current capacity. Missing reset times
+  // retain their existing meaning, matching the scheduler's quota admission.
+  const currentEntries = entries.filter((entry) => {
+    const reset = Date.parse(entry.reset_at ?? '')
+    return !Number.isFinite(reset) || reset > now
+  })
   let minRemaining: number | null = null
   let resetAt: string | null = null
-  for (const entry of entries) {
+  for (const entry of currentEntries) {
     if (!isValidFraction(entry.remaining_fraction)) continue
     if (minRemaining == null || entry.remaining_fraction < minRemaining) {
       minRemaining = entry.remaining_fraction
@@ -48,7 +55,7 @@ function pickTightestWindow(
   }
   if (minRemaining == null) {
     const fallbackReset =
-      entries.find((entry) => entry.reset_at)?.reset_at ?? null
+      currentEntries.find((entry) => entry.reset_at)?.reset_at ?? null
     return { utilization: null, resetAt: fallbackReset }
   }
   return {
@@ -57,16 +64,26 @@ function pickTightestWindow(
   }
 }
 
+const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
 export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
-  if (environment.auth_method !== 'oauth') {
+  // Hide numeric readings when no OAuth subscription exists or the snapshot
+  // was explicitly marked unknown. Stale snapshots retain their last valid
+  // non-expired window readings while surfacing stale copy via
+  // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
+  if (
+    environment.auth_method !== 'oauth' ||
+    environment.quota_status?.snapshot_state === 'unknown'
+  ) {
     return {
       fiveHour: { utilization: null, resetAt: null },
       weekly: { utilization: null, resetAt: null },
     }
   }
+  const now = Date.now()
   const groups = environment.account?.quota_groups ?? []
   const fiveHourEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === '5h')
@@ -74,12 +91,26 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   const weeklyEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === 'weekly')
   )
-  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries)
+  const quotas = environment.account?.quotas ?? []
+  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
   const fiveHour =
     fiveHourFromGroups.utilization != null
       ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [])
-  const weekly = pickTightestWindow(weeklyEntries)
+      : pickTightestWindow(quotas, now)
+  const weeklyFromGroups = pickTightestWindow(weeklyEntries, now)
+  const longHorizonQuotas =
+    weeklyFromGroups.utilization == null && weeklyEntries.length === 0
+      ? quotas.filter((entry) => {
+          const reset = Date.parse(entry.reset_at ?? '')
+          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+        })
+      : []
+  const weekly =
+    weeklyFromGroups.utilization != null
+      ? weeklyFromGroups
+      : longHorizonQuotas.length > 0
+        ? pickTightestWindow(longHorizonQuotas, now)
+        : weeklyFromGroups
   return { fiveHour, weekly }
 }
 
@@ -116,7 +147,7 @@ export function geminiSlot(
           Boolean(persistedUnsched) ||
           Boolean(status.blocker)
         ? 'unschedulable'
-        : status.group === 'restricted'
+        : status.group === 'restricted' || status.group === 'quota_exhausted'
           ? 'restricted'
           : 'on'
   const unschedulableReason =
@@ -145,17 +176,24 @@ export function geminiSlot(
       : null
   const activeSlots =
     typeof environment.inflight === 'number' &&
-    Number.isFinite(environment.inflight)
+    Number.isSafeInteger(environment.inflight) &&
+    environment.inflight >= 0
       ? environment.inflight
       : typeof environment.active_slots === 'number' &&
-          Number.isFinite(environment.active_slots)
+          Number.isSafeInteger(environment.active_slots) &&
+          environment.active_slots >= 0
         ? environment.active_slots
-        : 0
+        : null
   return {
     id: environment.id,
     name: environment.name,
     gemini: environment,
     owner_user_id: environment.owner_user_id ?? null,
+    supplier: environment.supplier ?? null,
+    supplier_id:
+      environment.supplier_id ?? environment.supplier?.supplier_id ?? null,
+    supplier_name:
+      environment.supplier_name ?? environment.supplier?.supplier_name ?? null,
     origin: environment.owner_user_id ? 'admin_assigned' : 'platform',
     schedulable,
     schedule_state: scheduleState,
@@ -182,7 +220,10 @@ export function geminiSlot(
         }
       : {}),
     ...(circuit ? { circuit } : {}),
-    email: account?.email || undefined,
+    email:
+      account?.email ||
+      environment.computer_profile?.account?.principal_email ||
+      undefined,
     expires_at: account?.expires_at || undefined,
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
@@ -203,7 +244,7 @@ export function geminiSlot(
           max_concurrency: seatsMax,
         }
       : {}),
-    inflight: activeSlots,
+    ...(activeSlots != null ? { inflight: activeSlots } : {}),
     ...(usage
       ? {
           today_cost: usage.today_cost,
@@ -249,7 +290,10 @@ export function geminiSlot(
           last_probe: {
             at: account.checked_at,
             ok: account.state === 'ok' || account.state === 'partial',
-            source: 'gemini_account_check',
+            source:
+              account.usage_source === 'agy_usage'
+                ? 'agy_usage'
+                : 'gemini_account_check',
             ...(account.error_code ? { code: account.error_code } : {}),
             ...(accountError ? { error: accountError } : {}),
             ...(typeof account.http_status === 'number'

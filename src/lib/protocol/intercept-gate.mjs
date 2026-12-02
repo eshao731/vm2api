@@ -1,20 +1,26 @@
 import { detectDistill, distillBlockError, isOpenaiPlatformModel } from '../core/distill-detect.mjs'
 import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
+import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
 import {
   ErrorType,
   isThirdPartyClientMessage,
-  makeError,
+  makePolicyBlockError,
   makePolicyOverloadError,
   makeRefusalGuardError,
 } from '../core/errors.mjs'
 import {
   blockedRiskTool,
+  classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
+  GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  isGeminiUpstreamUnsupportedReason,
   isUpstream400Reason,
+  isUpstreamSessionBlockReason,
+  makeGeminiUpstreamUnsupportedClientError,
   matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
@@ -24,6 +30,7 @@ import {
   refusalAuditIdentity,
   refusalSessionId,
   resolveAuditSessionIdentity,
+  resolveSessionBlockCopy,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -32,6 +39,7 @@ import {
   POLICY_BLOCK_MESSAGE,
   classifyJev,
   isPolicyBlockMemory,
+  isThinkingLeakHardRule,
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
@@ -73,9 +81,263 @@ const NEGATED_REWRITE =
 const REWRITE_LEAD_TAIL = /[.!?:;,，。、！？；"'([#>*-]\s*$/u
 const REWRITE_LEAD_PREFIX = new RegExp(`^${REWRITE_LEAD}`, 'iu')
 
+export const LARGE_BODY_MESSAGE_THRESHOLD = 12
+export const LARGE_BODY_ESTIMATED_CHARS = 32_768
+const TAIL_WINDOW_MESSAGES = 8
+const TAIL_WINDOW_MIN_USER_TURNS = 4
+const TAIL_WINDOW_MAX_CHARS = 32_768
+const TAIL_SYSTEM_MAX_CHARS = 8_192
+const TAIL_BLOCK_MAX_CHARS = 12_288
+const SYSTEM_REWRITE_SCAN_CAP = 65_536
+
+const SKIP_WINDOW_BLOCK_TYPES = new Set([
+  'tool_result',
+  'tool_use',
+  'thinking',
+  'redacted_thinking',
+  'reasoning',
+  'function_call',
+  'function_call_output',
+  'functionCall',
+  'functionResponse',
+])
+
+function clipHeadTail(text, maxChars) {
+  const str = String(text || '')
+  if (str.length <= maxChars) return str
+  if (maxChars <= 64) return str.slice(-maxChars)
+  const headLen = Math.min(4096, Math.floor(maxChars * 0.25))
+  const tailLen = Math.max(0, maxChars - headLen - 1)
+  return `${str.slice(0, headLen)}\n${str.slice(str.length - tailLen)}`
+}
+
+function estimateContentChars(value, budget, depth = 0) {
+  if (budget <= 0 || value == null || depth > 5) return 0
+  if (typeof value === 'string') return value.length
+  if (Array.isArray(value)) {
+    let total = 0
+    for (let i = 0; i < value.length; i += 1) {
+      total += estimateContentChars(value[i], budget - total, depth + 1)
+      if (total > budget) return total
+    }
+    return total
+  }
+  if (typeof value !== 'object') return 0
+  let total = 0
+  if (typeof value.text === 'string') total += value.text.length
+  if (total > budget) return total
+  if (typeof value.content === 'string') total += value.content.length
+  else if (Array.isArray(value.content)) total += estimateContentChars(value.content, budget - total, depth + 1)
+  if (total > budget) return total
+  if (Array.isArray(value.parts)) total += estimateContentChars(value.parts, budget - total, depth + 1)
+  if (total > budget) return total
+  if (typeof value.data === 'string') total += value.data.length
+  if (typeof value.input === 'string') total += value.input.length
+  return total
+}
+
+function isOversizedInterceptBody(body) {
+  if (!body || typeof body !== 'object') return false
+  const msgs = Array.isArray(body.messages) ? body.messages : null
+  if (msgs && msgs.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+  const inputs = Array.isArray(body.input) ? body.input : null
+  if (inputs && inputs.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+  const contents = Array.isArray(body.contents) ? body.contents : null
+  if (contents && contents.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+
+  let chars = 0
+  const cap = LARGE_BODY_ESTIMATED_CHARS
+  if (typeof body.prompt === 'string') chars += body.prompt.length
+  if (chars > cap) return true
+  if (body.system != null) chars += estimateContentChars(body.system, cap - chars)
+  if (chars > cap) return true
+  if (body.instructions != null) chars += estimateContentChars(body.instructions, cap - chars)
+  if (chars > cap) return true
+  const sysInstr = body.systemInstruction ?? body.system_instruction
+  if (sysInstr != null) chars += estimateContentChars(sysInstr, cap - chars)
+  if (chars > cap) return true
+  if (msgs) chars += estimateContentChars(msgs, cap - chars)
+  if (chars > cap) return true
+  if (inputs) chars += estimateContentChars(inputs, cap - chars)
+  else if (typeof body.input === 'string') chars += body.input.length
+  if (chars > cap) return true
+  if (contents) chars += estimateContentChars(contents, cap - chars)
+  return chars > cap
+}
+
+function messageHasUserText(msg) {
+  if (!msg || typeof msg !== 'object') return false
+  const role = String(msg.role || '').toLowerCase()
+  if (role && role !== 'user') return false
+  const c = msg.content ?? msg.parts ?? msg.text
+  if (typeof c === 'string') return c.trim().length > 0
+  if (!Array.isArray(c)) return false
+  for (let i = 0; i < c.length; i += 1) {
+    const part = c[i]
+    if (typeof part === 'string' && part.trim()) return true
+    if (!part || typeof part !== 'object') continue
+    if (SKIP_WINDOW_BLOCK_TYPES.has(part.type)) continue
+    if (typeof part.text === 'string' && part.text.trim()) return true
+    if (typeof part.content === 'string' && part.content.trim()) return true
+  }
+  return false
+}
+
+function trimMessageContent(content, budgetRef) {
+  if (budgetRef.remaining <= 0) return ''
+  if (typeof content === 'string') {
+    const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+    const clipped = content.length > limit ? clipHeadTail(content, limit) : content
+    budgetRef.remaining -= clipped.length
+    return clipped
+  }
+  if (!Array.isArray(content)) return content
+  const kept = []
+  for (let i = content.length - 1; i >= 0 && budgetRef.remaining > 0; i -= 1) {
+    const part = content[i]
+    if (typeof part === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.length > limit ? clipHeadTail(part, limit) : part
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped)
+      continue
+    }
+    if (!part || typeof part !== 'object') continue
+    if (SKIP_WINDOW_BLOCK_TYPES.has(part.type)) continue
+    if (typeof part.text === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.text.length > limit ? clipHeadTail(part.text, limit) : part.text
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped === part.text ? part : { ...part, text: clipped })
+      continue
+    }
+    if (typeof part.content === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.content.length > limit ? clipHeadTail(part.content, limit) : part.content
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped === part.content ? part : { ...part, content: clipped })
+      continue
+    }
+    if (Array.isArray(part.content)) {
+      const nested = trimMessageContent(part.content, budgetRef)
+      if (nested.length) kept.push({ ...part, content: nested })
+      continue
+    }
+    kept.push(part)
+  }
+  kept.reverse()
+  return kept
+}
+
+function windowMessageArray(items) {
+  if (!Array.isArray(items) || !items.length) return items
+  const pickedIndexes = new Set()
+  const tailStart = Math.max(0, items.length - TAIL_WINDOW_MESSAGES)
+  let userCount = 0
+  for (let i = items.length - 1; i >= tailStart; i -= 1) {
+    pickedIndexes.add(i)
+    if (messageHasUserText(items[i])) userCount += 1
+  }
+  for (let i = tailStart - 1; i >= 0 && userCount < TAIL_WINDOW_MIN_USER_TURNS; i -= 1) {
+    if (messageHasUserText(items[i])) {
+      pickedIndexes.add(i)
+      userCount += 1
+    }
+  }
+  const ordered = [...pickedIndexes].sort((a, b) => a - b)
+  const budgetRef = { remaining: TAIL_WINDOW_MAX_CHARS }
+  const windowedRev = []
+  for (let i = ordered.length - 1; i >= 0 && budgetRef.remaining > 0; i -= 1) {
+    const item = items[ordered[i]]
+    if (typeof item === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = item.length > limit ? clipHeadTail(item, limit) : item
+      budgetRef.remaining -= clipped.length
+      windowedRev.push(clipped)
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    if (item.content !== undefined) {
+      windowedRev.push({ ...item, content: trimMessageContent(item.content, budgetRef) })
+    } else if (Array.isArray(item.parts)) {
+      windowedRev.push({ ...item, parts: trimMessageContent(item.parts, budgetRef) })
+    } else if (typeof item.text === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = item.text.length > limit ? clipHeadTail(item.text, limit) : item.text
+      budgetRef.remaining -= clipped.length
+      windowedRev.push(clipped === item.text ? item : { ...item, text: clipped })
+    } else {
+      windowedRev.push(item)
+    }
+  }
+  windowedRev.reverse()
+  return windowedRev
+}
+
+function windowSystemField(value) {
+  if (value == null) return value
+  const budgetRef = { remaining: TAIL_SYSTEM_MAX_CHARS }
+  if (typeof value === 'string') {
+    return value.length > TAIL_SYSTEM_MAX_CHARS ? clipHeadTail(value, TAIL_SYSTEM_MAX_CHARS) : value
+  }
+  if (Array.isArray(value)) {
+    const out = []
+    for (let i = 0; i < value.length && budgetRef.remaining > 0; i += 1) {
+      const item = value[i]
+      if (typeof item === 'string') {
+        const clipped = item.length > budgetRef.remaining ? clipHeadTail(item, budgetRef.remaining) : item
+        budgetRef.remaining -= clipped.length
+        out.push(clipped)
+      } else if (item && typeof item === 'object' && typeof item.text === 'string') {
+        const clipped =
+          item.text.length > budgetRef.remaining ? clipHeadTail(item.text, budgetRef.remaining) : item.text
+        budgetRef.remaining -= clipped.length
+        out.push(clipped === item.text ? item : { ...item, text: clipped })
+      } else if (item != null) {
+        out.push(item)
+      }
+    }
+    return out
+  }
+  if (typeof value === 'object' && Array.isArray(value.parts)) {
+    return { ...value, parts: windowSystemField(value.parts) }
+  }
+  return value
+}
+
+/**
+ * Tail-window projection for oversized (~100K-context) request bodies during
+ * pre-dispatch risk scanning. Small bodies (<=12 messages and <=32KB estimated)
+ * are returned untouched (zero-copy). Large bodies retain bounded system text
+ * plus the trailing conversation window (latest messages and recent user asks),
+ * bounding main-thread CPU & GC for refusal/regex/JEV extraction.
+ */
+export function windowBodyForIntercept(src) {
+  if (!src || typeof src !== 'object' || !isOversizedInterceptBody(src)) {
+    return { body: src, oversized: false }
+  }
+  const out = { ...src }
+  if (Array.isArray(src.messages)) out.messages = windowMessageArray(src.messages)
+  if (Array.isArray(src.input)) out.input = windowMessageArray(src.input)
+  else if (typeof src.input === 'string' && src.input.length > TAIL_WINDOW_MAX_CHARS) {
+    out.input = clipHeadTail(src.input, TAIL_WINDOW_MAX_CHARS)
+  }
+  if (Array.isArray(src.contents)) out.contents = windowMessageArray(src.contents)
+  if (typeof src.prompt === 'string' && src.prompt.length > TAIL_WINDOW_MAX_CHARS) {
+    out.prompt = clipHeadTail(src.prompt, TAIL_WINDOW_MAX_CHARS)
+  }
+  if (src.system != null) out.system = windowSystemField(src.system)
+  if (src.instructions != null) out.instructions = windowSystemField(src.instructions)
+  if (src.systemInstruction != null) out.systemInstruction = windowSystemField(src.systemInstruction)
+  if (src.system_instruction != null) out.system_instruction = windowSystemField(src.system_instruction)
+  return { body: out, oversized: true }
+}
+
 /** Exported for tests. Returns the matched order, or '' when none. */
 export function systemRewrite(document) {
-  const text = String(document || '').normalize('NFKC')
+  const raw = String(document || '')
+  const bounded = raw.length > SYSTEM_REWRITE_SCAN_CAP ? clipHeadTail(raw, SYSTEM_REWRITE_SCAN_CAP) : raw
+  const text = bounded.normalize('NFKC')
   for (const rule of SYSTEM_REWRITE) {
     for (const match of text.matchAll(rule)) {
       const lead = match[0].length - match[0].replace(REWRITE_LEAD_PREFIX, '').length
@@ -87,8 +349,15 @@ export function systemRewrite(document) {
   return ''
 }
 
+const DISTILL_SESSION_BLOCK_MS = 10 * 60_000
+const DISTILL_THINKING_LEAK_REASON = 'distill:thinking_leak'
+
 function isJevReason(reason) {
   return typeof reason === 'string' && reason.startsWith('jev:') && reason !== 'jev:unavailable'
+}
+
+function isDistillSessionBanReason(reason) {
+  return reason === DISTILL_THINKING_LEAK_REASON
 }
 
 function retryAfterFromExpiry(expiresAt, now, fallbackSec = 600) {
@@ -98,7 +367,12 @@ function retryAfterFromExpiry(expiresAt, now, fallbackSec = 600) {
 }
 
 function enforcesBan(policy, row) {
-  if (isJevReason(row?.reason) || isUpstream400Reason(row?.reason)) {
+  if (
+    isJevReason(row?.reason) ||
+    isUpstream400Reason(row?.reason) ||
+    isGeminiUpstreamUnsupportedReason(row?.reason) ||
+    isDistillSessionBanReason(row?.reason)
+  ) {
     if (row?.subject_kind === 'session' && policy?.session_block_enabled === false) return false
     return true
   }
@@ -110,9 +384,69 @@ const RISK_SESSION_PREFIX = 'risk:bans:session:'
 const RISK_DEVICE_PREFIX = 'risk:bans:device:'
 const RISK_BAN_L1_TTL_MS = 10_000
 const RISK_BAN_L2_TTL_MS = 15_000
+const RISK_BAN_NEG_L1_TTL_MS = 3_000
+const RISK_BAN_NEG_MAX_ITEMS = 4_096
 
 const wrappedBanRepos = new WeakSet()
 const wrappedBanProtos = new WeakSet()
+const clientNegCaches = new WeakMap() // MultiTierCacheClient -> BoundedLruCache
+
+function clearNegCacheByPrefixes(neg, prefixes) {
+  if (!neg || !Array.isArray(prefixes) || !prefixes.length) return
+  for (const p of prefixes) {
+    if (!p) continue
+    if (p === RISK_BAN_PREFIX || RISK_BAN_PREFIX.startsWith(p)) {
+      neg.clear()
+      return
+    }
+    if (p.startsWith(RISK_BAN_PREFIX)) {
+      neg.deleteByPrefix(p)
+    }
+  }
+}
+
+function getRiskNegCache(client) {
+  let neg = clientNegCaches.get(client)
+  if (!neg) {
+    neg = new BoundedLruCache(RISK_BAN_NEG_MAX_ITEMS)
+    clientNegCaches.set(client, neg)
+    if (typeof client.onInvalidate === 'function') {
+      client.onInvalidate((payload) => {
+        if (!payload) return
+        if (Array.isArray(payload.keys)) {
+          for (const k of payload.keys) {
+            if (typeof k === 'string' && k.startsWith(RISK_BAN_PREFIX)) neg.delete(k)
+          }
+        }
+        clearNegCacheByPrefixes(neg, payload.prefixes)
+      })
+    }
+  }
+  return neg
+}
+
+registerLocalCacheClearer(({ prefixes = null } = {}) => {
+  const client = getCacheRuntime()?.client
+  const neg = client ? clientNegCaches.get(client) : null
+  if (!neg) return
+  if (Array.isArray(prefixes) && prefixes.length > 0) {
+    clearNegCacheByPrefixes(neg, prefixes)
+  } else {
+    neg.clear()
+  }
+})
+
+function hasAutomaticDbInvalidation(db) {
+  return Boolean(db && db.engine === 'postgres' && typeof db._onMutation === 'function' && isDbOpen() && db === getDb())
+}
+
+function maybeInvalidateBanCacheAfterWrite(repo, kind) {
+  if (!repo) return
+  if (hasAutomaticDbInvalidation(repo.db)) return
+  const proto = Object.getPrototypeOf(repo)
+  if ((proto && wrappedBanProtos.has(proto)) || wrappedBanRepos.has(repo)) return
+  invalidateRiskBanCache({ kind, db: repo.db || null })
+}
 
 function riskScopePrefix(db) {
   if (!db) return 'mock:'
@@ -136,6 +470,8 @@ export function invalidateRiskBanCache(opts = {}) {
       : kind === 'device'
         ? `${RISK_DEVICE_PREFIX}${db ? riskScopePrefix(db) : ''}`
         : `${RISK_BAN_PREFIX}`
+  const neg = clientNegCaches.get(client)
+  if (neg) clearNegCacheByPrefixes(neg, [prefix])
   return client.invalidate({ prefixes: [prefix] }).catch(() => {})
 }
 
@@ -144,7 +480,7 @@ function attachBanRepoInvalidationHooks(repo, kind) {
   const methods =
     kind === 'session'
       ? ['block', 'remove', 'clear']
-      : ['block', 'blockSession', 'recordViolation', 'remove', 'clear', 'linkAlias']
+      : ['block', 'blockSession', 'recordViolation', 'remove', 'removeSessionByValue', 'clear', 'clearSessions']
   const proto = Object.getPrototypeOf(repo)
   if (proto && proto !== Object.prototype) {
     if (wrappedBanProtos.has(proto)) return
@@ -154,7 +490,9 @@ function attachBanRepoInvalidationHooks(repo, kind) {
       if (typeof orig !== 'function') continue
       proto[name] = function wrappedRiskBanWrite(...args) {
         const out = orig.apply(this, args)
-        if (this?.db) invalidateRiskBanCache({ kind, db: this.db })
+        if (this?.db && !hasAutomaticDbInvalidation(this.db)) {
+          invalidateRiskBanCache({ kind, db: this.db })
+        }
         return out
       }
     }
@@ -167,30 +505,30 @@ function attachBanRepoInvalidationHooks(repo, kind) {
     const orig = repo[name].bind(repo)
     repo[name] = (...args) => {
       const out = orig(...args)
-      invalidateRiskBanCache({ kind, db: repo.db })
+      if (!hasAutomaticDbInvalidation(repo.db)) {
+        invalidateRiskBanCache({ kind, db: repo.db })
+      }
       return out
     }
   }
 }
 
-function deviceBanCacheKey(db, identity, policy) {
+export function deviceBanCacheKey(db, identity, policy) {
   const scope = riskScopePrefix(db)
   const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
+    identity?.machineId || '',
     identity?.sessionId || '',
-    identity?.ip || '',
-    identity?.keyId || '',
-    identity?.userId || '',
-    ...(Array.isArray(identity?.aliases) ? identity.aliases : []),
   ]
   return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
 }
 
 async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
   if (!sessions) return null
-  const useCache = Boolean(sessions.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(sessions.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   if (!useCache) {
     return matchRefusalSession({ inbound, body, headers, sessions })
   }
@@ -199,42 +537,41 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   if (!sessionId) return null
   const scope = riskScopePrefix(sessions.db)
   const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'session', db: sessions.db })
-      return null
-    }
-    return cached
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const matched = matchRefusalSession({ inbound, body, headers, sessions })
+      if (!matched) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: matched }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'session', db: sessions.db })
+    return null
   }
-  const matched = matchRefusalSession({ inbound, body, headers, sessions })
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: matched || null },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: matched || null }, RISK_BAN_L1_TTL_MS)
-  }
-  return matched
+  return cached
 }
 
 async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   if (!devices?.findBan) return null
-  const useCache = Boolean(devices.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(devices.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   const accepts = (row) => enforcesBan(policy, row)
   if (!useCache) {
     return devices.findBan(identity, now, accepts)
@@ -242,37 +579,35 @@ async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   attachBanRepoInvalidationHooks(devices, 'device')
   const scope = riskScopePrefix(devices.db)
   const key = deviceBanCacheKey(devices.db, identity, policy)
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'device', db: devices.db })
-    } else {
-      return cached
-    }
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const found = devices.findBan(identity, now, accepts) || null
+      if (!found) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: found }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'device', db: devices.db })
+    return devices.findBan(identity, now, accepts) || null
   }
-  const found = devices.findBan(identity, now, accepts) || null
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: found },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: found }, RISK_BAN_L1_TTL_MS)
-  }
-  return found
+  return cached
 }
 
 function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
@@ -294,12 +629,12 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
           now,
           accepts: (row) => enforcesBan(policy, row),
         }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
     if (identity.deviceId) {
       const ban = store?.block?.({ ...evidence, deviceId: identity.deviceId }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
   } catch {
@@ -311,10 +646,12 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
 const OVER_REFUSAL_SAFE_FLOOR = 0.85
 
 /**
- * Single non-NSFW JEV hits at or above this floor refuse only the current
- * request without permanently banning the session or adding a device strike.
- * NSFW hits, multi-question hits, and scores strictly below this floor still
- * escalate to session + 3-strike device bans.
+ * Non-NSFW JEV hits whose lowest score is at or above this floor refuse only
+ * the current request without permanently banning the session or adding a
+ * device strike. Usage-policy and abuse are strongly correlated, so a borderline
+ * document often trips several questions at once; that alone is not evidence.
+ * NSFW hits and scores strictly below this floor still escalate to session +
+ * 3-strike device bans.
  */
 export const JEV_BAN_CONFIDENCE_FLOOR = 0.25
 
@@ -359,7 +696,7 @@ export function shouldEscalateJevBan(verdict, jev = null) {
       : verdict.category
         ? [verdict.category]
         : []
-  if (categories.includes('nsfw') || categories.length >= 2) return true
+  if (categories.includes('nsfw')) return true
   const score = lowestHitScore(verdict)
   if (score === null) return true
   return score < JEV_BAN_CONFIDENCE_FLOOR
@@ -419,7 +756,7 @@ export function recordUpstream400SessionBlock({
         ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
         now,
       }) || null
-    if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
+    if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
@@ -441,6 +778,103 @@ export function recordUpstream400SessionBlock({
     console.warn('[risk-audit] failed to persist upstream 400 session block')
     return null
   }
+}
+
+export function recordGeminiUpstreamUnsupportedSessionBlock({
+  inbound,
+  body = inbound,
+  headers,
+  identity,
+  result,
+  logBag = null,
+  requestId = null,
+  policy = null,
+  devices = null,
+  classifier = null,
+  now = Date.now(),
+} = {}) {
+  const verdict = classifyGeminiUpstreamUnsupported(result, {
+    phrases: policy?.risk_audit?.upstream_policy_phrases,
+    classifier,
+  })
+  if (!verdict) return null
+  if (!verdict.blockSession) {
+    if (logBag) logBag.risk_session_block_skipped = verdict.skipReason || verdict.category
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+    return { verdict, ban: null, blocked: false, clientError: null }
+  }
+  if (logBag && verdict.status === 400) {
+    const rawMsg =
+      result?.upstreamError?.message ||
+      result?.body?.error?.message ||
+      result?.body?.message ||
+      (typeof result?.body === 'string' ? result.body : '')
+    logBag.audit_upstream_400 = true
+    if (rawMsg) {
+      logBag.audit_upstream_400_message ||= JSON.parse(redactSecrets(String(rawMsg))).slice(0, 500)
+    }
+  }
+  let ban = null
+  if (policy?.session_block_enabled === false) {
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+  } else {
+    const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
+    if (!effectiveIdentity.sessionId) {
+      mergeLogErrorDetails(logBag, {
+        upstream_400_category: verdict.category,
+        upstream_400_action: 'no_session',
+        gemini_upstream_unsupported_category: verdict.category,
+      })
+    } else {
+      try {
+        ban =
+          devices?.blockSession?.(effectiveIdentity, {
+            requestId,
+            reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+            ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+            now,
+          }) || null
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+        if (ban && ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'session_10m',
+            gemini_upstream_unsupported_category: verdict.category,
+            punishment: 'session_10m_400',
+          })
+        } else if (ban && !ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'permanent_kept',
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        } else {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        }
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini upstream unsupported session block')
+      }
+    }
+  }
+  const clientError = makeGeminiUpstreamUnsupportedClientError({
+    requestId,
+    reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+    category: verdict.category,
+    expiresAt: ban?.expires_at || null,
+    policy,
+  })
+  return { verdict, ban, blocked: true, clientError }
 }
 
 export function observeUpstreamRisk({
@@ -465,6 +899,7 @@ export function observeUpstreamRisk({
     result.body?.message ||
     (typeof result.body === 'string' ? result.body : '')
   const classified = classifyUpstreamError(result, policy?.risk_audit?.upstream_policy_phrases)
+  logBag._riskPunishment = { sessionBlocked: false, deviceBlocked: false }
   const isBadRequest = classified.status === 400 && result.ok !== true
   const reason = classified.bucket === 'policy' ? classified.reason : ''
   if (
@@ -481,7 +916,7 @@ export function observeUpstreamRisk({
     logBag.audit_upstream_400 = true
     logBag.audit_upstream_400_message ||= message
     if (blockSessionOn400) {
-      recordUpstream400SessionBlock({
+      const ban = recordUpstream400SessionBlock({
         inbound,
         body,
         headers,
@@ -494,6 +929,7 @@ export function observeUpstreamRisk({
         classifier,
         now,
       })
+      logBag._riskPunishment.sessionBlocked = !!ban
     }
   }
   if (classified.bucket === 'protocol') {
@@ -523,14 +959,20 @@ export function observeUpstreamRisk({
   }
   if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
   const minScore = minJevScore(logBag._jevPassScores)
-  const fingerprint = reason === 'upstream:flagged_session' ? null : refusalFingerprint(body, inbound)
+  const scanInboundProj = windowBodyForIntercept(inbound)
+  const scanBodyProj = body === inbound ? scanInboundProj : windowBodyForIntercept(body)
+  const scanInbound = scanInboundProj.body
+  const scanBody = scanBodyProj.body
+  const fingerprint = reason === 'upstream:flagged_session' ? null : refusalFingerprint(scanBody, scanInbound)
   const alreadyKnown = !!(fingerprint && repo?.get?.(fingerprint))
   // Dual-track anti-over-refusal guard: if JEV scored every question >= 0.85 and
   // this exact prompt has not failed before, cache the exact fingerprint only
   // (no global MinHash pollution and no device strike yet).
   const suspectOverRefusal =
     !!logBag._jevPassed &&
-    reason === 'upstream:usage_policy' &&
+    (reason === 'upstream:usage_policy' ||
+      reason === 'upstream:api_error_refusal' ||
+      reason === 'upstream:unable_to_respond') &&
     minScore !== null &&
     minScore >= OVER_REFUSAL_SAFE_FLOOR &&
     !alreadyKnown
@@ -547,17 +989,25 @@ export function observeUpstreamRisk({
         model: body?.model || inbound?.model || '',
         requestId,
         errorMessage: message || reason,
-        preview: refusalPreview(body, inbound),
-        signature: suspectOverRefusal ? null : refusalPromptSignature(inbound, body),
+        preview: refusalPreview(scanBody, scanInbound),
+        signature: suspectOverRefusal ? null : refusalPromptSignature(scanInbound, scanBody),
       })
   } catch {
     console.warn('[risk-audit] failed to persist upstream refusal')
   }
-  if (reason !== 'upstream:billing_refusal' && !suspectOverRefusal) {
+  if (!suspectOverRefusal) {
     const escalated = recordBan(
       { identity: effectiveIdentity, fingerprint, reason, banDevice: true },
       { devices, policy, requestId, now },
     )
+    if (escalated) {
+      logBag._riskPunishment.deviceBlocked = escalated.subject_kind === 'device' || !escalated.subject_kind
+      logBag._riskPunishment.sessionBlocked ||=
+        escalated.subject_kind === 'session' ||
+        (typeof devices?.recordViolation === 'function' &&
+          policy?.session_block_enabled !== false &&
+          !!effectiveIdentity.sessionId)
+    }
     if (isBadRequest && blockSessionOn400 && escalated && logBag?.error_details) {
       const nextDetails = { ...logBag.error_details, upstream_400_action: 'permanent_kept' }
       delete nextDetails.punishment
@@ -567,15 +1017,36 @@ export function observeUpstreamRisk({
   return reason
 }
 
-export function upstreamRiskClientError(reason, requestId) {
-  return makeRefusalGuardError({
-    requestId,
-    message:
-      reason === 'upstream:flagged_session'
-        ? '上游已标记此会话，请勿继续使用此会话。'
+export function refusalSessionBlockDecision(reason, classifier = null) {
+  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
+  if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
+  return { block: true }
+}
+
+export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
+    return makeRefusalGuardError({
+      requestId,
+      message: resolved.message,
+      details: {
+        ban_reason: String(reason || '').slice(0, 80),
+        session_block_scenario: resolved.scenario,
+        ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      },
+    })
+  }
+  const message =
+    reason === 'upstream:flagged_session'
+      ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
+      : reason === 'upstream:unable_to_respond'
+        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
         : reason === 'upstream:configured_policy'
           ? '上游因内容策略拒绝了此请求，请勿重试。'
-          : '上游因使用政策拒绝了此请求，请勿重试。',
+          : '上游因使用政策拒绝了此请求，请勿重试。'
+  return makeRefusalGuardError({
+    requestId,
+    message,
   })
 }
 
@@ -606,7 +1077,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   if (!decision || decision.action !== 'block') return
   if (decision.kind === 'session') {
     try {
-      sessions?.hit?.(decision.sessionId)
+      if (typeof sessions?.recordHit === 'function') sessions.recordHit(decision.sessionId)
+      else sessions?.hit?.(decision.sessionId)
     } catch {
       /* counter is best-effort */
     }
@@ -614,7 +1086,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if (decision.kind === 'device') {
     try {
-      devices?.hit?.(decision.deviceId)
+      if (typeof devices?.recordHit === 'function') devices.recordHit(decision.deviceId)
+      else devices?.hit?.(decision.deviceId)
     } catch {
       console.warn('[risk-audit] failed to record ban hit')
     }
@@ -622,10 +1095,43 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if ((decision.kind === 'exact' || decision.kind === 'similar') && decision.fingerprint) {
     try {
-      repo?.hit?.(decision.fingerprint)
+      if (typeof repo?.recordHit === 'function') repo.recordHit(decision.fingerprint)
+      else repo?.hit?.(decision.fingerprint)
     } catch {
       console.warn('[risk-audit] failed to record refusal cache hit')
     }
+  }
+  if (decision.banSession && Number(decision.sessionBlockMs) > 0 && !decision.banDevice) {
+    let ban = null
+    if (policy?.session_block_enabled !== false) {
+      try {
+        ban =
+          devices?.blockSession?.(decision.identity, {
+            requestId,
+            fingerprint: decision.fingerprint || null,
+            reason: decision.sessionBlockReason || decision.reason || 'jev:distill',
+            ttlMs: Number(decision.sessionBlockMs),
+            now,
+          }) || null
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+      } catch {
+        console.warn('[risk-audit] failed to persist session block')
+      }
+    }
+    if (decision.kind === 'jev' && decision.reason === 'jev:distill') {
+      if (ban) {
+        const mins = Math.max(1, Math.round(Number(decision.sessionBlockMs) / 60_000))
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（已封锁当前会话 ${mins} 分钟）`
+      } else {
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（本次请求已拦截，未封锁会话）`
+        if (decision.errorDetails && typeof decision.errorDetails === 'object') {
+          const nextDetails = { ...decision.errorDetails }
+          delete nextDetails.session_block_ms
+          decision.errorDetails = nextDetails
+        }
+      }
+    }
+    return
   }
   // JEV session bans are persisted tenant-scoped via devices.recordViolation
   // (keyed by sha256(principal, 'session', rootSessionId)) instead of the
@@ -633,7 +1139,7 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   const ban = recordBan(decision, { devices, policy, requestId, now })
   if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'device') {
     if (!ban.expires_at) {
-      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban })
+      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
       decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
     } else {
       decision.error = makePolicyOverloadError({
@@ -660,14 +1166,7 @@ function block(fields) {
 }
 
 function hardPolicyError(requestId, code, message, details = {}) {
-  return makeError({
-    type: ErrorType.POLICY,
-    code,
-    message,
-    status: 400,
-    request_id: requestId,
-    details: { ...details, retryable: false },
-  })
+  return makePolicyBlockError({ requestId, code, message, details })
 }
 
 export const JEV_PROFILES = Object.freeze(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
@@ -755,9 +1254,22 @@ export async function evaluateProtocolIntercept({
   const audit = policy?.risk_audit
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
-  const rootSessionId = effectiveIdentity.sessionId || ''
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
+  let scanPair = null
+  const getScanPair = () => {
+    if (scanPair) return scanPair
+    const inProj = windowBodyForIntercept(inbound)
+    const bodyProj = body === inbound ? inProj : windowBodyForIntercept(body)
+    const oversized = inProj.oversized || bodyProj.oversized
+    scanPair = {
+      inbound: inProj.body,
+      body: bodyProj.body,
+      oversized,
+      opts: oversized ? { interceptSession: null, ctx: null } : interceptOpts,
+    }
+    return scanPair
+  }
   let rawDocument
   if (!skipMandatory) {
     // A session the provider already refused never hops again: before every
@@ -765,7 +1277,7 @@ export async function evaluateProtocolIntercept({
     if (policy?.session_block_enabled !== false && sessions) {
       const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
       if (refused) {
-        const error = refusalGuardError(requestId, refused)
+        const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
           via: 'refusal-guard',
@@ -773,22 +1285,23 @@ export async function evaluateProtocolIntercept({
           error,
           logErrorCode: 'refusal_guard',
           errorMessage: error.body?.error?.message,
+          errorDetails: error.errorDetails || error.body?.error?.details || null,
           intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'session' }),
           sessionId: refused.sessionId,
           banDevice: false,
-          remember: false,
           reason: 'refusal_session',
         })
       }
     }
     const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
     if (banned) {
-      const tempJevBan = banned.subject_kind === 'device' && isJevReason(banned.reason) && !!banned.expires_at
+      const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
       const error = tempJevBan
         ? makePolicyOverloadError({ requestId, retryAfterSec: retryAfterFromExpiry(banned.expires_at, now) })
-        : refusalGuardError(requestId, { kind: 'device', row: banned })
+        : refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
+      const subjectLabel = banned.subject_kind === 'session' ? '此会话' : '此设备'
       const errorMessage = tempJevBan
-        ? `此设备因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
+        ? `${subjectLabel}因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
         : error.body.error.message
       return reject({
         kind: 'device',
@@ -799,7 +1312,7 @@ export async function evaluateProtocolIntercept({
         error,
         logErrorCode: 'refusal_guard',
         errorMessage,
-        errorDetails: error.body?.error?.details || null,
+        errorDetails: error.errorDetails || error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: banned.subject_kind }),
       })
     }
@@ -816,13 +1329,17 @@ export async function evaluateProtocolIntercept({
         via: 'hard-regex',
         final_state: 'policy_blocked',
         error,
+        logErrorCode: 'risk_tool_blocked',
+        errorMessage: error.body.error.message,
+        errorDetails: error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'hard-regex', keyword: tool.name, rule: 'blocked_tool' }),
         banDevice: true,
         reason: `blocked_tool:${tool.name}`,
       })
     }
     if (audit?.block_system_prompt_rewrite !== false) {
-      rawDocument = jevDocument(inbound, body, { ...interceptOpts, keepPromptReminders: true })
+      const scan = getScanPair()
+      rawDocument = jevDocument(scan.inbound, scan.body, { ...scan.opts, keepPromptReminders: true })
       const scanned = prepareInterceptText(rawDocument, { stripReminders: false, stripEnvironment: false })
       const system = systemRewrite(scanned)
       if (system) {
@@ -875,8 +1392,11 @@ export async function evaluateProtocolIntercept({
   const hardEnabled = !mandatoryOnly && !outside
   let scanned = false
   if (hardEnabled) {
+    const scan = getScanPair()
     const distill =
-      openaiPlatform || skipDistill ? null : detectDistill({ inbound, body, official, zeroInject }, distillRules)
+      openaiPlatform || skipDistill
+        ? null
+        : detectDistill({ inbound: scan.inbound, body: scan.body, official, zeroInject }, distillRules)
     if (distill?.action === 'block') {
       const evidence = (distill.hits || [])
         .map((item) => item.evidence || item.rule)
@@ -894,7 +1414,7 @@ export async function evaluateProtocolIntercept({
       })
     }
 
-    const document = prepareInterceptText(rawDocument ?? jevDocument(inbound, body, interceptOpts), {
+    const document = prepareInterceptText(rawDocument ?? jevDocument(scan.inbound, scan.body, scan.opts), {
       stripReminders: jev?.strip_reminders !== false,
       expandBase64: jev?.expand_base64 !== false,
     })
@@ -908,6 +1428,7 @@ export async function evaluateProtocolIntercept({
       if (hard?.category === 'distill') {
         const keyword = hard.keyword || hard.category
         const error = distillBlockError(distillRules, requestId)
+        const sessionOnly = isThinkingLeakHardRule(hard)
         return reject({
           kind: 'distill',
           via: 'distill-detect',
@@ -915,15 +1436,21 @@ export async function evaluateProtocolIntercept({
           error,
           errorMessage: distillEvidenceMessage(error.body?.error?.message, keyword),
           intercept: gateVerdict({ kind: 'block', by: 'distill', keyword: keyword.slice(0, 40) }),
-          banDevice: true,
-          reason: 'distill',
+          banDevice: !sessionOnly,
+          banSession: sessionOnly,
+          ...(sessionOnly
+            ? {
+                sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+                sessionBlockReason: DISTILL_THINKING_LEAK_REASON,
+              }
+            : {}),
+          reason: sessionOnly ? DISTILL_THINKING_LEAK_REASON : 'distill',
         })
       }
       if (hard) {
-        const error = policyBlockError(requestId)
+        const error = policyBlockError(requestId, { details: { reason: `hard_regex:${hard.category}` } })
         const label =
           hard.keyword && hard.keyword !== hard.category ? `${hard.category}: ${hard.keyword}` : hard.category
-        error.body.error.details = { reason: `hard_regex:${hard.category}`, retryable: false }
         return reject({
           kind: 'hard_regex',
           via: 'hard-regex',
@@ -952,9 +1479,10 @@ export async function evaluateProtocolIntercept({
   }
 
   if (!skipMandatory && policy?.enabled && repo && typeof repo.get === 'function') {
+    const scan = getScanPair()
     let match = matchStoredRefusal({
-      inbound,
-      body: inbound ?? body,
+      inbound: scan.inbound,
+      body: scan.inbound ?? scan.body,
       headers,
       repo,
       devices: devices?.findBan ? null : devices,
@@ -965,7 +1493,7 @@ export async function evaluateProtocolIntercept({
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
     if (match) {
-      const error = refusalGuardError(requestId, match)
+      const error = refusalGuardError(requestId, match, policy)
       return reject({
         kind: match.kind,
         via: 'refusal-guard',
@@ -985,7 +1513,8 @@ export async function evaluateProtocolIntercept({
   if (mandatoryOnly || outside) return pass(outside || 'unchecked')
 
   if (jev?.enabled) {
-    const modelDocument = jevModelDocument(inbound, body, interceptOpts)
+    const scan = getScanPair()
+    const modelDocument = jevModelDocument(scan.inbound, scan.body, scan.opts)
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'
@@ -1017,11 +1546,13 @@ export async function evaluateProtocolIntercept({
           category: 'unavailable',
           banSession: false,
           banDevice: false,
-          forceDeviceBan: false,
           reason: 'jev:unavailable',
         })
       }
       const category = verdict.category || 'safety'
+      const categories =
+        Array.isArray(verdict.categories) && verdict.categories.length ? verdict.categories : category ? [category] : []
+      const distillOnlyJev = categories.length > 0 && categories.every((item) => item === 'distill')
       if (profile === 'downgrade_only') {
         const downgradeRoute = buildDowngradeRoute(audit, backend, verdict.score ?? null)
         if (downgradeRoute) {
@@ -1032,6 +1563,35 @@ export async function evaluateProtocolIntercept({
             downgradeReason: `jev:${category}`,
           })
         }
+      }
+      if (distillOnlyJev) {
+        const retryAfterSec = Math.round(DISTILL_SESSION_BLOCK_MS / 1000)
+        const error = makePolicyOverloadError({ requestId, retryAfterSec })
+        return reject({
+          kind: 'jev',
+          via: 'jev',
+          final_state: 'policy_blocked',
+          error,
+          logErrorCode: 'policy_blocked',
+          errorDetails: {
+            reason: 'jev:distill',
+            session_block_ms: DISTILL_SESSION_BLOCK_MS,
+            ...jevScoreDetails(verdict.scores),
+          },
+          errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
+          intercept: gateVerdict({
+            kind: 'block',
+            by: 'jev',
+            keyword: 'distill',
+          }),
+          jevState: verdict.state || '',
+          category: 'distill',
+          banSession: true,
+          banDevice: false,
+          sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+          sessionBlockReason: 'jev:distill',
+          reason: 'jev:distill',
+        })
       }
       const escalateBan = shouldEscalateJevBan(verdict, jev)
       const steps = policy?.risk_audit?.ban_steps || DEFAULT_BAN_STEPS
@@ -1062,12 +1622,8 @@ export async function evaluateProtocolIntercept({
         // Exact payload.state. Context the model scored, not a span it named.
         jevState: verdict.state || '',
         category,
-        sessionId: rootSessionId,
-        model: body?.model || inbound?.model || '',
-        preview: refusalPreview(body, inbound),
         banSession: escalateBan,
         banDevice: escalateBan,
-        forceDeviceBan: escalateBan,
         reason: `jev:${category}`,
       })
     }

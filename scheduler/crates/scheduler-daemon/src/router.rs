@@ -1,6 +1,6 @@
 use crate::auth::require_internal_token;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -12,10 +12,10 @@ use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CommitRequest,
     CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DrainRequest, DrainResponse,
-    ExplainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, ReleaseRequest,
-    ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse, StickyListResponse,
-    StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
-    UnrestResponse,
+    ExplainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, LiveSnapshotResponse,
+    ReleaseRequest, ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse,
+    StickyListResponse, StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse,
+    UnrestRequest, UnrestResponse,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -53,11 +53,20 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Body limit for the internal control-plane API.
+///
+/// axum's default is 2 MiB, but bootstrap carries every live sticky binding plus the full
+/// config snapshot (about 370 B per binding), so ~6k bindings already exceeded it and the
+/// scheduler stayed fail-closed after every restart. This API is reachable only through the
+/// local UDS with the internal token, so a generous cap is safe.
+const INTERNAL_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -> Router {
     let state = AppState { engine };
 
     Router::new()
         .route("/internal/v1/health", get(handle_health))
+        .route("/internal/v1/live", get(handle_live))
         .route("/internal/v1/bootstrap", post(handle_bootstrap))
         .route("/internal/v1/config/sync", post(handle_config_sync))
         .route("/internal/v1/nodes/telemetry", post(handle_telemetry))
@@ -78,11 +87,16 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
             internal_token,
             require_internal_token,
         ))
+        .layer(DefaultBodyLimit::max(INTERNAL_BODY_LIMIT_BYTES))
         .with_state(state)
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(state.engine.health())
+}
+
+async fn handle_live(State(state): State<AppState>) -> Json<LiveSnapshotResponse> {
+    Json(state.engine.live_snapshot())
 }
 
 async fn handle_bootstrap(
@@ -197,6 +211,9 @@ async fn handle_delete_sticky(
         }
         if body_q.node_key.is_some() {
             query.node_key = body_q.node_key;
+        }
+        if body_q.record_reset.is_some() {
+            query.record_reset = body_q.record_reset;
         }
     }
     Ok(Json(state.engine.delete_sticky(&query)))

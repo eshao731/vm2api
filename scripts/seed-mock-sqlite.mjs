@@ -286,6 +286,76 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       )
     }
 
+    // 5b. codex_slot_runtime (Codex high-frequency quota/park/health table; never stores raw tokens)
+    const insCodexRt = db.prepare(`
+      INSERT INTO codex_slot_runtime (
+        vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
+        subscription_active_until, extra_json, credits_json, reset_credits_json,
+        window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
+        limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
+        refresh_error, refresh_error_at, usage_updated_at, updated_at
+      ) VALUES (${Array(21).fill('?').join(', ')})
+    `)
+    insCodexRt.run(
+      'vm-01',
+      'acct-codex-01',
+      'codex1@mock.local',
+      'plus',
+      'plus',
+      new Date(nowMs + 20 * dayMs).toISOString(),
+      JSON.stringify({ codex_5h_used_percent: 25, codex_7d_used_percent: 40 }),
+      JSON.stringify({ has_credits: true, unlimited: false, balance: '12.50' }),
+      JSON.stringify({ available_count: 1, credits: [{ expires_at: new Date(nowMs + 7 * dayMs).toISOString() }] }),
+      JSON.stringify({ '5h': [{ t: nowMs - hourMs, u: 0.25 }] }),
+      25,
+      40,
+      new Date(nowMs + 2 * hourMs).toISOString(),
+      new Date(nowMs + 5 * dayMs).toISOString(),
+      null,
+      null,
+      null,
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+    insCodexRt.run(
+      'vm-02',
+      'acct-codex-02',
+      'codex2@mock.local',
+      'pro',
+      'pro',
+      null,
+      JSON.stringify({ codex_5h_used_percent: 100, codex_7d_used_percent: 65 }),
+      null,
+      null,
+      null,
+      100,
+      65,
+      new Date(nowMs + hourMs).toISOString(),
+      new Date(nowMs + 3 * dayMs).toISOString(),
+      nowMs + hourMs,
+      nowMs + hourMs,
+      'quota_5h_local',
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+
+    // 5c. vm_daily_session_creations (Anthropic per-account daily new session creation ledger)
+    const todayUtcKey = new Date(nowMs).toISOString().slice(0, 10)
+    const insDailySession = db.prepare(`
+      INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-01', 'vm-01', nowMs - hourMs)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-02', 'vm-01', nowMs - 10 * 60 * 1000)
+    db.prepare(`
+      INSERT INTO vm_daily_session_reservations (lease_token, platform, account_key, session_id, vm_id, reserved_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('tok-mock-01', 'anthropic', 'acct-mock-01', 'sess-daily-pending', 'vm-01', nowMs, nowMs + 600_000)
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',

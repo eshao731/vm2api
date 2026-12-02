@@ -127,6 +127,7 @@ pub enum SystemPromptMode {
     #[default]
     Passthrough,
     InheritGlobal,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -200,6 +201,8 @@ pub enum ErrorClass {
     Server5xx,
     Client4xx,
     ContextTooLong,
+    /// Locally detected request/response contract failure, not evidence of node health.
+    RequestProtocol,
     JevBlocked,
     Refusal,
     PermanentBan,
