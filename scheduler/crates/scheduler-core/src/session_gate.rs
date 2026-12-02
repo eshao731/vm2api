@@ -1,18 +1,10 @@
-//! Value-stored, ABA-free, strict FIFO single-session serialization gate.
-//!
-//! Invariants:
-//! 1. Stored **by value** inside `DashMap<ScopedSessionKey, SessionGateState>` (no inner
-//!    `Arc<Mutex<_>>`), eliminating Detached-`Arc` ABA races by construction.
-//! 2. Maximum true concurrency for any `(start_pool_id, model_family, session_id)` is strictly 1.
-//! 3. Acquire, enqueue, direct FIFO handoff, and empty-entry `occ.remove()` execute atomically
-//!    under a single `DashMap::entry(key)` shard lock with zero `.await` while locked.
-//! 4. `SessionWaitGuard::drop` closes `rx` FIRST before entering `OccupiedEntry`, then removes
-//!    the waiter or relays any in-flight handed-off token to the next FIFO waiter.
-//! 5. Never nested with `NodeMutable` or `SwrrRound` locks.
-
+//! Atomic root-session FIFO. Strict requests run alone. Two explicitly compatible
+//! Codex HTTP requests may overlap on one reserved account, with ordinary leases.
+//! Queue updates and token transfers run under one shard lock, never a node lock.
+use compact_str::CompactString;
 use dashmap::DashMap;
 use dashmap::mapref::entry::{Entry, OccupiedEntry};
-use scheduler_proto::{ScheduleError, ScopedSessionKey};
+use scheduler_proto::{NodeKey, ScheduleError, ScopedSessionKey};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,14 +14,41 @@ use tokio::sync::oneshot;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct GateToken(pub u64);
 
-struct GateWaiter {
-    waiter_id: u64,
-    tx: oneshot::Sender<GateToken>,
+#[derive(Clone, Debug)]
+pub struct Lane {
+    pub owner: CompactString,
+    pub id: CompactString,
 }
 
-/// Stored by value in `DashMap<ScopedSessionKey, SessionGateState>`.
+impl Lane {
+    fn compatible(&self, other: &Lane) -> bool {
+        self.owner == other.owner
+            && if self.id == "cache" || other.id == "cache" {
+                self.id == other.id
+            } else {
+                self.id != other.id
+            }
+    }
+}
+
+pub type AccountHome = (NodeKey, CompactString);
+
+struct Grant {
+    token: GateToken,
+    home: Option<AccountHome>,
+}
+struct GateWaiter {
+    waiter_id: u64,
+    tx: oneshot::Sender<Grant>,
+    lane: Option<Lane>,
+    ready: bool,
+}
+#[derive(Default)]
 pub struct SessionGateState {
     holder: Option<GateToken>,
+    lane: Option<Lane>,
+    home: Option<AccountHome>,
+    sibling: Option<GateToken>,
     waiters: VecDeque<GateWaiter>,
 }
 
@@ -76,7 +95,10 @@ impl SessionGateTable {
     /// Read-only peek for `/explain` dry-run; never blocks or mutates state.
     pub fn peek(&self, key: &ScopedSessionKey) -> (bool, usize) {
         match self.gates.get(key) {
-            Some(entry) => (entry.holder.is_some(), entry.waiters.len()),
+            Some(entry) => (
+                entry.holder.is_some() || entry.sibling.is_some(),
+                entry.waiters.len(),
+            ),
             None => (false, 0),
         }
     }
@@ -93,71 +115,219 @@ impl SessionGateTable {
         queue_max: u32,
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
-        let wait_rx = {
-            // Single shard lock critical section: zero `.await`, zero nested locks.
+        self.acquire_lane(key, no_queue, queue_max, timeout_ms, None)
+            .await
+    }
+
+    pub async fn acquire_lane(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        no_queue: bool,
+        queue_max: u32,
+        timeout_ms: u64,
+        lane: Option<Lane>,
+    ) -> Result<GateHoldGuard, ScheduleError> {
+        let delay = lane.as_ref().is_some_and(|l| l.id == "cache");
+        let waiter = {
             match self.gates.entry(key.clone()) {
-                Entry::Vacant(vacant) => {
-                    let tok = self.alloc_token();
-                    vacant.insert(SessionGateState {
-                        holder: Some(tok),
-                        waiters: VecDeque::new(),
+                Entry::Vacant(v) => {
+                    let token = self.alloc_token();
+                    v.insert(SessionGateState {
+                        holder: Some(token),
+                        lane,
+                        ..Default::default()
                     });
-                    return Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok));
+                    return Ok(GateHoldGuard::new(self.clone(), key.clone(), token, None));
                 }
                 Entry::Occupied(mut occ) => {
-                    let state = occ.get_mut();
-                    if state.holder.is_none() {
-                        let tok = self.alloc_token();
-                        state.holder = Some(tok);
-                        return Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok));
-                    }
                     if no_queue {
                         self.metrics
                             .reject_in_flight
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(ScheduleError::SessionInFlight);
                     }
-                    if state.waiters.len() >= queue_max as usize {
+                    if occ.get().waiters.len() >= queue_max as usize {
                         self.metrics
                             .reject_queue_full
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(ScheduleError::SessionQueueFull);
                     }
-                    let waiter_id = self.alloc_waiter_id();
-                    let (tx, rx) = oneshot::channel();
-                    state.waiters.push_back(GateWaiter { waiter_id, tx });
-                    (waiter_id, rx)
+                    let (waiter, guard) = self.make_waiter(key, lane, !delay);
+                    occ.get_mut().waiters.push_back(waiter);
+                    self.dispatch(occ);
+                    guard
                 }
             }
         };
+        self.wait(waiter, timeout_ms, delay).await
+    }
 
-        let mut wait_guard = SessionWaitGuard {
-            table: Arc::clone(self),
-            gate_key: key.clone(),
-            waiter_id: wait_rx.0,
-            rx: wait_rx.1,
-            completed: false,
+    fn make_waiter(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        lane: Option<Lane>,
+        ready: bool,
+    ) -> (GateWaiter, SessionWaitGuard) {
+        let waiter_id = self.alloc_waiter_id();
+        let (tx, rx) = oneshot::channel();
+        (
+            GateWaiter {
+                waiter_id,
+                tx,
+                lane,
+                ready,
+            },
+            SessionWaitGuard {
+                table: self.clone(),
+                gate_key: key.clone(),
+                waiter_id,
+                rx,
+                completed: false,
+            },
+        )
+    }
+
+    async fn wait(
+        self: &Arc<Self>,
+        mut guard: SessionWaitGuard,
+        timeout_ms: u64,
+        delay: bool,
+    ) -> Result<GateHoldGuard, ScheduleError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let grant = tokio::select! {
+            biased;
+            g = &mut guard.rx => g.ok(),
+            _ = tokio::time::sleep_until(deadline) => None,
+            _ = tokio::time::sleep(Duration::from_secs(2)), if delay => {
+                if let Entry::Occupied(mut occ) = self.gates.entry(guard.gate_key.clone()) {
+                    if let Some(w) = occ.get_mut().waiters.iter_mut().find(|w| w.waiter_id == guard.waiter_id) {
+                        w.ready = true;
+                    }
+                    self.dispatch(occ);
+                }
+                tokio::time::timeout_at(deadline, &mut guard.rx).await.ok().and_then(Result::ok)
+            }
         };
-
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut wait_guard.rx).await {
-            Ok(Ok(tok)) => {
-                wait_guard.completed = true;
-                Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
-            }
-            Ok(Err(_)) | Err(_) => {
-                // `wait_guard` drops here: closes `rx` first, then either removes itself from
-                // `waiters` or relays an already-handed-off token inside the same shard lock.
-                self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
-                Err(ScheduleError::SessionQueueTimeout)
-            }
+        if let Some(g) = grant {
+            guard.completed = true;
+            Ok(GateHoldGuard::new(
+                self.clone(),
+                guard.gate_key.clone(),
+                g.token,
+                g.home,
+            ))
+        } else {
+            self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
+            Err(ScheduleError::SessionQueueTimeout)
         }
     }
 
-    /// Release gate held by `expected_tok`, handing off directly to FIFO head or removing entry.
-    pub fn release(&self, key: &ScopedSessionKey, expected_tok: GateToken) {
-        if let Entry::Occupied(occ) = self.gates.entry(key.clone()) {
-            handoff_or_remove_occupied(occ, expected_tok, &self.next_token);
+    // The tentative sibling could not reserve the primary's node. Restore its
+    // original position ahead of later arrivals, using the remaining deadline.
+    pub async fn wait_exclusive(
+        self: &Arc<Self>,
+        mut g: GateHoldGuard,
+        timeout_ms: u64,
+    ) -> Result<GateHoldGuard, ScheduleError> {
+        let (waiter, guard) = self.make_waiter(&g.gate_key, None, false);
+        if let Entry::Occupied(mut occ) = self.gates.entry(g.gate_key.clone()) {
+            debug_assert_eq!(occ.get().sibling, Some(g.token));
+            occ.get_mut().waiters.push_front(waiter);
+            occ.get_mut().sibling = None;
+            g.armed = false;
+            self.dispatch(occ);
         }
+        self.wait(guard, timeout_ms, false).await
+    }
+
+    fn dispatch(&self, mut occ: OccupiedEntry<'_, ScopedSessionKey, SessionGateState>) {
+        let s = occ.get_mut();
+        while s.sibling.is_none() {
+            let Some(head) = s.waiters.front() else { break };
+            let home = if s.holder.is_none() {
+                None
+            } else if head.ready
+                && s.lane
+                    .as_ref()
+                    .zip(head.lane.as_ref())
+                    .is_some_and(|(a, b)| a.compatible(b))
+            {
+                let Some(home) = s.home.clone() else { break };
+                Some(home)
+            } else {
+                break;
+            };
+            let w = s.waiters.pop_front().unwrap();
+            let token = self.alloc_token();
+            let sibling = home.is_some();
+            if w.tx.send(Grant { token, home }).is_err() {
+                continue;
+            }
+            if sibling {
+                s.sibling = Some(token);
+            } else {
+                s.holder = Some(token);
+                s.lane = w.lane;
+                s.home = None;
+            }
+        }
+        if s.holder.is_none() && s.sibling.is_none() && s.waiters.is_empty() {
+            occ.remove();
+        }
+    }
+
+    pub fn publish_home(
+        &self,
+        key: &ScopedSessionKey,
+        token: GateToken,
+        home: &AccountHome,
+    ) -> bool {
+        if let Entry::Occupied(mut occ) = self.gates.entry(key.clone()) {
+            if occ.get().holder == Some(token) && occ.get().lane.is_some() {
+                occ.get_mut().home = Some(home.clone());
+                self.dispatch(occ);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn release_locked(
+        &self,
+        mut occ: OccupiedEntry<'_, ScopedSessionKey, SessionGateState>,
+        token: GateToken,
+    ) {
+        let s = occ.get_mut();
+        if s.holder == Some(token) {
+            s.holder = None;
+            s.lane = None;
+            s.home = None;
+        } else if s.sibling == Some(token) {
+            s.sibling = None;
+        } else {
+            return;
+        }
+        self.dispatch(occ);
+    }
+
+    pub fn release(&self, key: &ScopedSessionKey, token: GateToken) {
+        if let Entry::Occupied(occ) = self.gates.entry(key.clone()) {
+            self.release_locked(occ, token);
+        }
+    }
+
+    // A shared grant may never move to another node. Atomically close the
+    // primary to new siblings before switching away from its reserved home.
+    pub fn can_switch(&self, key: &ScopedSessionKey, token: GateToken) -> bool {
+        if let Some(mut s) = self.gates.get_mut(key) {
+            if s.holder != Some(token) || s.sibling.is_some() {
+                return false;
+            }
+            s.home = None;
+            s.lane = None;
+            return true;
+        }
+        false
     }
 
     /// Re-arm a `GateHoldGuard` from an immutable `(gate_key, gate_token)` extracted from
@@ -167,33 +337,8 @@ impl SessionGateTable {
         gate_key: ScopedSessionKey,
         token: GateToken,
     ) -> GateHoldGuard {
-        GateHoldGuard::new(Arc::clone(self), gate_key, token)
+        GateHoldGuard::new(Arc::clone(self), gate_key, token, None)
     }
-}
-
-/// Atomically hand off the gate to the next live FIFO waiter, or remove the empty entry
-/// under the exact same `OccupiedEntry` shard lock (zero ABA, zero leaks).
-fn handoff_or_remove_occupied(
-    mut occ: OccupiedEntry<'_, ScopedSessionKey, SessionGateState>,
-    expected_tok: GateToken,
-    next_token: &AtomicU64,
-) {
-    let state = occ.get_mut();
-    if state.holder != Some(expected_tok) {
-        return;
-    }
-
-    while let Some(waiter) = state.waiters.pop_front() {
-        let next_tok = GateToken(next_token.fetch_add(1, Ordering::Relaxed));
-        if waiter.tx.send(next_tok).is_ok() {
-            state.holder = Some(next_tok);
-            return;
-        }
-        // Waiter already cancelled and closed `rx`; skip to next FIFO waiter.
-    }
-
-    state.holder = None;
-    occ.remove();
 }
 
 /// RAII guard for an active gate holder prior to committing into `ActiveLease`.
@@ -202,15 +347,22 @@ pub struct GateHoldGuard {
     table: Arc<SessionGateTable>,
     gate_key: ScopedSessionKey,
     token: GateToken,
+    pub sibling_home: Option<AccountHome>,
     armed: bool,
 }
 
 impl GateHoldGuard {
-    fn new(table: Arc<SessionGateTable>, gate_key: ScopedSessionKey, token: GateToken) -> Self {
+    fn new(
+        table: Arc<SessionGateTable>,
+        gate_key: ScopedSessionKey,
+        token: GateToken,
+        sibling_home: Option<AccountHome>,
+    ) -> Self {
         Self {
             table,
             gate_key,
             token,
+            sibling_home,
             armed: true,
         }
     }
@@ -245,7 +397,7 @@ struct SessionWaitGuard {
     table: Arc<SessionGateTable>,
     gate_key: ScopedSessionKey,
     waiter_id: u64,
-    rx: oneshot::Receiver<GateToken>,
+    rx: oneshot::Receiver<Grant>,
     completed: bool,
 }
 
@@ -267,14 +419,12 @@ impl Drop for SessionWaitGuard {
                 .position(|w| w.waiter_id == self.waiter_id)
             {
                 state.waiters.remove(pos);
-                if state.holder.is_none() && state.waiters.is_empty() {
-                    occ.remove();
-                }
+                self.table.dispatch(occ);
             } else if let Ok(tok) = self.rx.try_recv() {
                 // Race fallback: previous holder already popped us and handed off `tok` before
                 // `rx.close()`. Relay `tok` directly to the next FIFO waiter (or remove if empty)
                 // within this exact same `OccupiedEntry` shard lock!
-                handoff_or_remove_occupied(occ, tok, &self.table.next_token);
+                self.table.release_locked(occ, tok.token);
             }
         }
     }

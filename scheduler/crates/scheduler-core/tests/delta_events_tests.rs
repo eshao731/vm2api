@@ -347,6 +347,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             exclude_nodes: vec![],
             keep_pin_on_model_gate: false,
             model_gated_node_keys: vec![],
+            codex_execution_lane: None,
             skip_session_gate: false,
             continuing_node_keys: vec![],
             session_affinity_first: true,

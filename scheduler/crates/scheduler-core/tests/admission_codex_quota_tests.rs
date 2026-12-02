@@ -95,6 +95,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         exclude_nodes: vec![],
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
+        codex_execution_lane: None,
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
@@ -405,4 +406,126 @@ fn temp_unschedulable_early_clear_via_zero_re_admits_despite_stale_snapshot() {
     let (admitted, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, until - 1);
     assert_eq!(excluded.len(), 0);
     assert_eq!(admitted.len(), 1);
+}
+
+fn lane_engine(slots: u32) -> Arc<scheduler_core::SchedulerEngine> {
+    use scheduler_proto::*;
+    let mut home = codex_node("home", None, None);
+    home.capacity.max_concurrency = slots;
+    home.capacity.codex_account_binding = Some("home-binding".into());
+    let mut other = codex_node("other", None, None);
+    other.capacity.max_concurrency = 20;
+    let mut pool = pool_with(home.clone());
+    pool.members.extend(pool_with(other.clone()).members);
+    pool.session_queue_timeout_ms = 5000;
+    pool.session_queue_max = 20;
+    let engine = Arc::new(scheduler_core::SchedulerEngine::new(Default::default()));
+    engine.bootstrap(BootstrapRequest {
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![home, other],
+            ..Default::default()
+        },
+        role: Role::Leader,
+        config_version: Some(1),
+        controller_epoch: "ep1".into(),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    engine
+}
+
+fn lane_req(name: &str, lane: Option<&str>) -> AcquireRequest {
+    let mut r = make_req("gpt-5.4", ModelFamily::Openai);
+    r.protocol = "openai.responses".into();
+    r.request_id = name.into();
+    r.api_key_scope.api_key_id = "key-53".into();
+    r.api_key_scope.default_pool_id = Some("pool_codex".into());
+    r.codex_execution_lane = lane.map(Into::into);
+    r
+}
+
+fn finish(engine: &scheduler_core::SchedulerEngine, r: scheduler_proto::AcquireResponse) {
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: r.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+}
+
+#[tokio::test]
+async fn cache_sibling_waits_two_seconds_shares_only_home_and_strict_barrier_drains_both() {
+    let e = lane_engine(4);
+    let mut r = lane_req("first", Some("cache"));
+    r.exclude_nodes = vec!["codex_vm:other".into()];
+    let a = e.acquire(r).await.unwrap();
+    // Keep the primary upstream silent. The second request must start before TTFT.
+    let b = e.acquire(lane_req("second", Some("cache"))).await.unwrap();
+    assert!(b.session_gate_wait_ms >= 1950);
+    assert!(b.explain.session_gate.same_account_sibling);
+    assert_eq!(a.selected_node.node_key, b.selected_node.node_key);
+    let third = e.acquire(lane_req("continuation", None));
+    tokio::pin!(third);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut third)
+            .await
+            .is_err()
+    );
+    finish(&e, a);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut third)
+            .await
+            .is_err()
+    );
+    finish(&e, b);
+    let strict = third.await.unwrap();
+    assert!(!strict.explain.session_gate.same_account_sibling);
+    finish(&e, strict);
+    assert_eq!(e.health().active_leases, 0);
+    assert_eq!(e.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn saturated_home_does_not_spill_and_preserves_waiter_position() {
+    use scheduler_proto::*;
+    let e = lane_engine(1);
+    let lane_a = format!("named:{}", "a".repeat(64));
+    let lane_b = format!("named:{}", "b".repeat(64));
+    let mut r = lane_req("first", Some(&lane_a));
+    r.exclude_nodes = vec!["codex_vm:other".into()];
+    let a = e.acquire(r).await.unwrap();
+    e.commit(CommitRequest {
+        lease_id: a.lease_id.clone(),
+    });
+    let b = e.acquire(lane_req("second", Some(&lane_b)));
+    tokio::pin!(b);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut b)
+            .await
+            .is_err()
+    );
+    let c = e.acquire(lane_req("later", None));
+    tokio::pin!(c);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut c)
+            .await
+            .is_err()
+    );
+    finish(&e, a);
+    let b = b.await.unwrap();
+    assert!(!b.explain.session_gate.same_account_sibling);
+    assert_eq!(b.selected_node.node_key, "codex_vm:home");
+    finish(&e, b);
+    finish(&e, c.await.unwrap());
+    assert_eq!(e.health().active_session_gates, 0);
 }

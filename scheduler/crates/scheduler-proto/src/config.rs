@@ -267,6 +267,9 @@ pub struct PoolMemberConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeCapacityConfig {
+    /// Fingerprint of the sole account in a Codex VM, absent for multi-account / unknown slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_binding: Option<CompactString>,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
     #[serde(default = "default_max_sessions")]
@@ -282,6 +285,7 @@ pub struct NodeCapacityConfig {
 impl Default for NodeCapacityConfig {
     fn default() -> Self {
         Self {
+            codex_account_binding: None,
             max_concurrency: default_max_concurrency(),
             max_sessions: default_max_sessions(),
             max_primary_sessions: None,

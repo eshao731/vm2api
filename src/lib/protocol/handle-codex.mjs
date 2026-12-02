@@ -10,6 +10,7 @@ import {
   repairCodexReplay,
 } from './responses-replay.mjs'
 import crypto from 'node:crypto'
+import { codexContinuation, codexExecutionLane } from './codex-execution-lane.mjs'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
@@ -55,6 +56,7 @@ import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import {
   openaiUsageAccountId,
   readCodexAccounts,
+  codexSingleAccountBinding,
   upsertCodexAccount,
   persistCodexCredentialState,
   markCodexGrantDead,
@@ -747,6 +749,7 @@ export async function handleCodexProtocol({
   schedulerRuntime = null,
   cfg = null,
 }) {
+  const rawLaneBody = inbound ?? ctx.body
   const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
   const allowed =
@@ -997,13 +1000,28 @@ export async function handleCodexProtocol({
   const useGoEgress =
     pfMode === 'go' &&
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
+  const laneScope =
+    protocol === 'openai.responses' &&
+    req.apiKeyKind === 'managed' &&
+    codex.execution_lane_key_ids.includes(req.apiKeyRecord?.id)
+  // A forwarded child Thread-Id is a local lane, not a replacement for
+  // the existing root cache key. Retain all higher-priority caller identities.
+  const threadFallback =
+    laneScope &&
+    (req.headers?.['thread-id'] || rawLaneBody?.thread_id) &&
+    rawLaneBody?.prompt_cache_key &&
+    !req.headers?.['session-id'] &&
+    !req.headers?.session_id
+  const identityHeaders = threadFallback ? { ...req.headers, 'thread-id': undefined } : req.headers
+  const rootBody = (value) => (threadFallback && value?.thread_id ? { ...value, thread_id: undefined } : value)
+  const identityBody = rootBody(converted.body)
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = officialCodexPassthrough ? 'rebuild' : outboundSessionMode(routing)
   const callerSession =
     extractCallerSession({
-      inbound: converted.body,
-      body: converted.body,
-      headers: req.headers,
+      inbound: identityBody,
+      body: identityBody,
+      headers: identityHeaders,
     }) || String(req?._responsesWsChainSessionId || '').trim()
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
@@ -1017,12 +1035,13 @@ export async function handleCodexProtocol({
       : null
 
   const effectivePoolAccess = poolAccess || req?._poolAccess || null
+  const suppliedIdentity = inboundIdentity || ctx?.inboundIdentity
   const effectiveIdentity =
-    inboundIdentity ||
-    ctx?.inboundIdentity ||
+    ((!threadFallback || ![req.headers?.['thread-id'], rawLaneBody?.thread_id].includes(suppliedIdentity?.sessionId)) &&
+      suppliedIdentity) ||
     resolveSchedulerIdentity({
-      inbound: inbound || body || converted.body,
-      headers: req.headers,
+      inbound: rootBody(inbound || body || converted.body),
+      headers: identityHeaders,
       poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
     })
@@ -1037,6 +1056,14 @@ export async function handleCodexProtocol({
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
+  const continuation = laneScope && [rawLaneBody, inbound, body, converted.body].some((b) => codexContinuation(req, b))
+  const lane =
+    laneScope &&
+    !continuation &&
+    !effectiveIdentity?.parentSessionId &&
+    codexExecutionLane(req, rawLaneBody, effectiveIdentity?.sessionId, {
+      originalBody: codex.execution_lane_raw_body_key_ids.includes(req.apiKeyRecord.id),
+    })
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1054,9 +1081,10 @@ export async function handleCodexProtocol({
     sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
     sessionIdSource: effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: !laneScope && Boolean(effectiveIdentity?.isEphemeralProbe),
+    ...(lane ? { codexExecutionLane: lane } : {}),
     // Previous-response continuations must retain FIFO ordering on every attempt.
-    ...(codex.skip_session_gate && !body?.previous_response_id && !inboundSession.previous_response_id
+    ...(codex.skip_session_gate && !laneScope && !body?.previous_response_id && !inboundSession.previous_response_id
       ? { skipSessionGate: true }
       : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
@@ -1128,6 +1156,16 @@ export async function handleCodexProtocol({
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
+    const sibling = acquired.explain?.session_gate?.same_account_sibling === true
+    if (laneScope)
+      logBag.hop_meta = {
+        ...logBag.hop_meta,
+        codex_execution: {
+          lane: lane ? (lane === 'cache' ? 'cache' : 'named') : 'strict',
+          sibling,
+          wait_ms: acquired.session_gate_wait_ms ?? null,
+        },
+      }
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
@@ -1149,7 +1187,7 @@ export async function handleCodexProtocol({
       }
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
+      if (sibling || switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
         await releaseActiveLeaseNow(
           neutral
             ? { outcome: 'aborted' }
@@ -1294,6 +1332,30 @@ export async function handleCodexProtocol({
         return sendCodexError(res, json, 503, last.body, { panelDiagnostics })
       }
 
+      const binding = acquired.explain?.session_gate?.codex_account_binding
+      if (
+        (sibling || (binding && !switches)) &&
+        (!binding ||
+          codexSingleAccountBinding(projectRoot, vm.id) !== binding ||
+          (ready.health?.accounts != null && ready.health.accounts !== 1))
+      ) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        stats.errors++
+        logBag.error_code = 'codex_account_binding_changed'
+        return sendCodexError(
+          res,
+          json,
+          503,
+          {
+            error: {
+              type: 'server_error',
+              code: logBag.error_code,
+              message: 'Codex account binding changed before dispatch',
+            },
+          },
+          { panelDiagnostics, retryAfterSec: 1 },
+        )
+      }
       hops += 1
       logBag.vm_id = vm.id
       logBag.attempt_count += 1
@@ -1338,6 +1400,11 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
+      if (laneScope) {
+        delete outboundBody.stream_id
+        delete outboundBody.thread_id
+        delete outboundBody.session_id
+      }
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1401,6 +1468,7 @@ export async function handleCodexProtocol({
               session,
               options: {
                 ...codexKernelRequestOptions(routing, vm),
+                ...(sibling ? { upstream_transport: 'http' } : {}),
                 installation_id: written?.installationId,
                 ...(wsReplay ? { ws_replay: wsReplay } : {}),
               },

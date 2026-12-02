@@ -242,6 +242,9 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
+    /// Authenticated controller hint for a self-contained Codex Responses request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_execution_lane: Option<CompactString>,
     /// Pool-level `session_affinity_first` (defaults to `true`): when `false`,
     /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
     #[serde(default = "default_true")]

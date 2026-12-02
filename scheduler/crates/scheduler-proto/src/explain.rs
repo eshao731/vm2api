@@ -53,6 +53,10 @@ pub enum ExcludeReason {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionGateExplain {
+    #[serde(default)]
+    pub same_account_sibling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_binding: Option<CompactString>,
     pub wait_ms: u64,
     pub busy_at_peek: bool,
     pub queue_depth_at_peek: usize,

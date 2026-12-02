@@ -74,6 +74,7 @@ import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
+import { codexSingleAccountBinding } from '../vm/codex-slot.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
 import { resolveAccountSessionKey, shouldGateSchedulerLease } from '../pool/daily-session-gate.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
@@ -2421,6 +2422,11 @@ export class SchedulerRuntime {
         // fine-grained vm.policy.allowed_models / vm.allowed_models is enforced via `allowed_node_keys` intersection.
         supported_models: [],
         capacity: {
+          ...(codex && routing.codex?.execution_lane_key_ids?.length
+            ? {
+                codex_account_binding: codexSingleAccountBinding(this.#cfg?.paths?.project, node_id),
+              }
+            : {}),
           max_concurrency: maxConc,
           max_sessions: maxSessions,
           max_primary_sessions: maxPrimarySessions,
@@ -3806,6 +3812,7 @@ export class SchedulerRuntime {
       parent_session_id: params.parentSessionId ?? params.parent_session_id ?? null,
       is_ephemeral_probe: Boolean(params.isEphemeralProbe ?? params.is_ephemeral_probe ?? false),
       no_queue: Boolean(params.noQueue ?? params.no_queue ?? false),
+      ...(params.codexExecutionLane ? { codex_execution_lane: params.codexExecutionLane } : {}),
       skip_session_gate: Boolean(params.skipSessionGate ?? params.skip_session_gate ?? false),
       is_admin_diagnostic: isAdminDiagnostic,
       session_affinity_first: sessionAffinityFirst,

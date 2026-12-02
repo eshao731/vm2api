@@ -14,6 +14,8 @@ export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'htt
 export const DEFAULT_CODEX_ROUTING = Object.freeze({
   enabled: true,
   skip_session_gate: false,
+  execution_lane_key_ids: [],
+  execution_lane_raw_body_key_ids: [],
   official_passthrough: true,
   // `auto` resolves the official Codex catalog client version at sync time,
   // falling back to the verified release pin when the registry is unavailable.
@@ -90,6 +92,14 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (!Object.prototype.hasOwnProperty.call(body, 'codex')) return
   if (!asObject(body.codex)) throw typedError('codex 必须是对象', 'invalid_codex_websocket')
   const codex = body.codex
+  for (const key of ['execution_lane_key_ids', 'execution_lane_raw_body_key_ids']) {
+    if (
+      Object.hasOwn(codex, key) &&
+      (!Array.isArray(codex[key]) || codex[key].some((id) => typeof id !== 'string' || !id.trim() || id !== id.trim()))
+    ) {
+      throw typedError(`codex.${key} 必须是非空 ID 字符串数组`, 'invalid_codex_execution_lane_keys')
+    }
+  }
   for (const key of ['force_fast_mode', 'preflight_metadata_passthrough']) {
     if (Object.hasOwn(codex, key) && typeof codex[key] !== 'boolean') {
       throw typedError(`codex.${key} 必须是布尔`, `invalid_codex_${key}`)
@@ -170,6 +180,12 @@ export function normalizeCodexRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     skip_session_gate: src.skip_session_gate === true,
+    execution_lane_key_ids: Array.isArray(src.execution_lane_key_ids)
+      ? src.execution_lane_key_ids.filter((id) => typeof id === 'string' && id.trim())
+      : [],
+    execution_lane_raw_body_key_ids: Array.isArray(src.execution_lane_raw_body_key_ids)
+      ? src.execution_lane_raw_body_key_ids.filter((id) => typeof id === 'string' && id.trim())
+      : [],
     official_passthrough: src.official_passthrough !== false,
     catalog_client_version:
       typeof src.catalog_client_version === 'string' && src.catalog_client_version.trim()

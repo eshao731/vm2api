@@ -16,6 +16,7 @@ import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import {
   codexKernelHealth,
+  streamCodexKernel,
   resetCodexKernelClientCachesForTests,
 } from '../../src/lib/transport/codex-kernel-client.mjs'
 
@@ -701,4 +702,113 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await new Promise((r) => setTimeout(r, 80))
   assert.ok(finishBags.length >= 3)
   assert.equal(finishBags[0].hop_meta?.codex_vm_timing?.attempts?.[0]?.upstream?.transport, 'websocket')
+})
+
+test('same account sibling reaches HTTP upstream before the primary WebSocket completes', {
+  skip: process.platform !== 'linux' || !KERNEL_BIN ? 'Linux Codex kernel required' : false,
+  timeout: 15_000,
+}, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sibling-'))
+  const vm = writeLoopbackVm(root, 'same-account', 'loop-token')
+  let firstWs
+  const seen = []
+  const done = (id) => ({
+    type: 'response.completed',
+    response: { id, object: 'response', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1 } },
+  })
+  const upstream = http.createServer(async (req, res) => {
+    const bytes = await readBytes(req)
+    const body = JSON.parse(
+      (req.headers['content-encoding'] === 'zstd' ? zlib.zstdDecompressSync(bytes) : bytes).toString(),
+    )
+    seen.push([
+      'http',
+      req.headers['session-id'] || req.headers.session_id,
+      body.prompt_cache_key,
+      req.headers.authorization,
+    ])
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end('data: ' + JSON.stringify(done('resp_sibling')) + '\n\n')
+  })
+  const wss = new WebSocketServer({ server: upstream })
+  const arrived = Promise.withResolvers()
+  wss.on('connection', (ws, req) => {
+    ws.on('message', (data) => {
+      const body = JSON.parse(String(data))
+      seen.push([
+        'ws',
+        req.headers['session-id'] || req.headers.session_id,
+        body.prompt_cache_key,
+        req.headers.authorization,
+      ])
+      firstWs = ws
+      ws.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_primary', output: [] } }))
+      arrived.resolve()
+    })
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  t.after(() => {
+    for (const ws of wss.clients) ws.terminate()
+    wss.close()
+    upstream.closeAllConnections()
+    upstream.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  fs.writeFileSync(
+    vm.configPath,
+    JSON.stringify({
+      vm_id: 'same-account',
+      device_id: '0f3c2b1a-1111-4222-8333-444455556666',
+      socket_path: vm.socketPath,
+      credential_path: vm.credPath,
+      internal_token: 'loop-token',
+      proxy_required: false,
+      upstream_transport: 'prefer_websocket',
+      test_endpoints: true,
+      chatgpt_base_url: 'http://127.0.0.1:' + upstream.address().port + '/backend-api/codex',
+    }),
+  )
+  const kernel = await spawnKernel({ binPath: KERNEL_BIN, configPath: vm.configPath, healthExec: vm.healthExec })
+  t.after(() => kernel.stop())
+  const sid = '11111111-1111-4111-8111-111111111111'
+  const run = (text, transport) =>
+    streamCodexKernel({
+      exec: vm.healthExec,
+      timeoutMs: 6000,
+      idleTimeoutMs: 6000,
+      onEvent: () => {},
+      envelope: {
+        session: { session_id: sid },
+        headers: { 'session-id': sid },
+        stream: true,
+        body: {
+          model: 'gpt-5.4',
+          instructions: 'test',
+          store: false,
+          stream: true,
+          prompt_cache_key: sid,
+          input: [{ role: 'user', content: text }],
+        },
+        options: { upstream_transport: transport },
+      },
+    })
+  const a = run('first', 'prefer_websocket')
+  await Promise.race([
+    arrived.promise,
+    a.then((r) => {
+      throw new Error('primary terminated before WS: ' + String(r.status))
+    }),
+  ])
+  const b = await run('second', 'http')
+  assert.equal(b.ok, true, JSON.stringify([b.status, b.terminalState]))
+  assert.deepEqual(
+    seen.map((r) => r.slice(0, 3)),
+    [
+      ['ws', sid, sid],
+      ['http', sid, sid],
+    ],
+  )
+  assert.ok(seen[0][3] && seen[0][3] === seen[1][3])
+  firstWs.send(JSON.stringify(done('resp_primary')))
+  assert.equal((await a).ok, true)
 })
