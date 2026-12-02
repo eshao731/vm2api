@@ -1850,6 +1850,7 @@ async function streamGoWorkerRaw({
   envelope = null,
   packedCodec = null,
   onInterruptReady = null,
+  preflightMetadataPassthrough = false,
   cliHop = false,
   cragPrint = null,
   promptSpec = null,
@@ -2238,6 +2239,13 @@ async function streamGoWorkerRaw({
     let responsesTerminal = null
     const assembler = createClaudeMessageAssembler()
     const pendingLines = []
+    // An early metadata frame commits the downstream status, but doesn't open the
+    // content gate for subsequent lifecycle frames or count as generated output.
+    let releaseMode = 'buffer'
+    const allowEarlyMetadata = codexResponses && preflightMetadataPassthrough
+    const isEarlyMetadata = (event) =>
+      allowEarlyMetadata &&
+      (event?.type === 'response.metadata' || (typeof event?.type === 'string' && event.type.startsWith('codex.')))
     const takeSseEvent = () => {
       try {
         const event = JSON.parse(dataBuf)
@@ -2248,28 +2256,26 @@ async function streamGoWorkerRaw({
       }
     }
     const flushCommit = async (triggerEvent = null) => {
-      if (committed) return
-      committed = true
-      if (firstReleaseType == null) {
-        firstReleaseType = typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null
+      releaseMode = isEarlyMetadata(triggerEvent) ? 'frame' : 'open'
+      if (!committed) {
+        committed = true
+        firstReleaseType = triggerEvent?.type || null
+        clientFirstWriteSourceType = firstSeenEventType || firstReleaseType
+        if (typeof onCommit === 'function')
+          onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })))
       }
-      if (clientFirstWriteSourceType == null) {
-        clientFirstWriteSourceType =
-          firstSeenEventType || (typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null)
-      }
-      if (typeof onCommit === 'function')
-        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })))
       if (onEvent) {
         for (const queued of pendingLines) await onEvent(queued)
       }
       pendingLines.length = 0
     }
     const emitLine = async (line) => {
-      if (!committed) {
+      if (releaseMode === 'buffer') {
         pendingLines.push(line)
         return
       }
       if (onEvent) await onEvent(line)
+      if (line === '' && releaseMode === 'frame') releaseMode = 'buffer'
     }
     const observeSseEvent = (event) => {
       if (!event) return event
@@ -2323,8 +2329,14 @@ async function streamGoWorkerRaw({
       return event
     }
     const shouldCommit = (event) =>
+      releaseMode !== 'open' &&
+      !!event &&
       lastError?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE &&
-      (isDownstreamCommitEvent(event) || (!!event && event === responsesTerminal))
+      (isDownstreamCommitEvent(event) ||
+        event === responsesTerminal ||
+        (committed && timing.snapshot().firstTokenAt != null) ||
+        (!lastError && isEarlyMetadata(event)) ||
+        (committed && (event.type === 'error' || event.type === 'response.failed')))
     const publicSseLine = (line, event) => {
       if (event?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE) return line
       const { body } = mapUpstreamError(503, event)

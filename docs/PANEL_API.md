@@ -378,6 +378,8 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 | `websocket.enabled` | `true` | 全局推理 WS 总闸，不影响面板终端或集群连接 |
 | `codex.websocket.enabled` | `true` | GPT 推理 WS 子闸；必须与总闸同时开启 |
 | `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接 |
+| `codex.force_fast_mode` | `false` | 对目录声明支持 priority 的 GPT 模型，使用原模型名并强制发送 `service_tier: "priority"`，覆盖客户端档位；与是否公开 `-fast` 别名无关。不改推理强度；不支持该档位时保留原请求。费用按请求档位计算，上游实际档位另记。 |
+| `codex.preflight_metadata_passthrough` | `false` | 原生 Responses 流（SSE / WebSocket）收到 `codex.*` 或 `response.metadata` 即按序发出；`response.created` / `response.in_progress` 本身不触发发送。元数据不计入 TTFT；发出后不能静默重试或改写 HTTP 状态。非流式与转换协议不受影响。 |
 | `codex.user_agent` | `auto` | 手动填写时优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录版本），不读取下游用户的系统信息；originator/version 由内核按所选画像生成，调用方不能覆盖 |
 | `codex.catalog_client_version` | `auto` | 模型目录同步的客户端版本，与推理 UA 分开 |
 | `codex.client_features.enabled` | `false` | 显式开启后上送槽位独立安装 UUID 与官方 `client_metadata`；不使用 VM/硬件指纹 |

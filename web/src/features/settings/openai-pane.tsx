@@ -1,5 +1,5 @@
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Fingerprint, ShieldCheck, Waypoints } from 'lucide-react'
+import { Fingerprint, Gauge, ShieldCheck, Waypoints } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -132,6 +132,39 @@ export function OpenaiPane({
               options={TRANSPORT_OPTIONS}
               disabled={saving || !wsLive}
               onChange={(upstream_transport) => update({ upstream_transport })}
+            />
+          </SettingRow>
+        </div>
+      </PaneSection>
+
+      <PaneSection
+        icon={Gauge}
+        title='响应速度'
+        desc='设置 GPT 请求的服务档位，以及流式客户端何时收到第一个事件。'
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='强制 Fast 模式'
+            desc='对支持优先档的 GPT 模型，覆盖客户端选择并请求 priority，无需使用 -fast 别名。可能增加费用；不改变推理强度。'
+          >
+            <Switch
+              checked={codex.force_fast_mode === true}
+              disabled={saving}
+              onCheckedChange={(force_fast_mode) => update({ force_fast_mode })}
+              aria-label='强制 Fast 模式'
+            />
+          </SettingRow>
+          <SettingRow
+            label='前置元数据事件立即透传'
+            desc='原生 Responses 流收到上游元数据就发送给客户端，不计为首字。发出后若上游失败，无法再静默换槽重试。'
+          >
+            <Switch
+              checked={codex.preflight_metadata_passthrough === true}
+              disabled={saving}
+              onCheckedChange={(preflight_metadata_passthrough) =>
+                update({ preflight_metadata_passthrough })
+              }
+              aria-label='前置元数据事件立即透传'
             />
           </SettingRow>
         </div>

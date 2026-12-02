@@ -9,6 +9,8 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { loadGptModelPolicy, syncGptIdsIntoPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 const rejectedToolSchema = {
@@ -265,6 +267,51 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
   }
   return { args, res, chunks, acquired }
 }
+
+test('Codex speed settings apply to the outgoing model and the native streaming client only', async (t) => {
+  openDatabase({ dbPath: ':memory:' })
+  loadGptModelPolicy({ force: true })
+  t.after(() => {
+    closeDatabase()
+    loadGptModelPolicy({ force: true })
+  })
+  syncGptIdsIntoPolicy([
+    { id: 'gpt-6.2-astra', catalog: { service_tiers: [{ id: 'priority' }] } },
+    { id: 'gpt-6.2-sol', catalog: { service_tiers: [] } },
+  ])
+  for (const [enabled, model, protocol, stream, tier, early] of [
+    [true, 'gpt-6.2-astra', 'openai.responses', true, 'priority', true],
+    [true, 'gpt-6.2-astra', 'openai.responses', false, 'priority', false],
+    [true, 'gpt-6.2-astra', 'openai.chat', true, 'priority', false],
+    [true, 'gpt-6.2-sol', 'openai.responses', true, 'flex', true],
+    [false, 'gpt-6.2-astra', 'openai.responses', true, 'flex', false],
+  ]) {
+    let sent
+    const fx = fixture(t, {
+      protocol,
+      body: {
+        model,
+        stream,
+        service_tier: 'flex',
+        reasoning: { effort: 'high' },
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+      },
+      hop: async (args) => {
+        sent = args
+        return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+      },
+    })
+    fx.args.routing.codex = { force_fast_mode: enabled, preflight_metadata_passthrough: enabled }
+    await handleCodexProtocol(fx.args)
+    assert.equal(sent.envelope.body.service_tier, tier)
+    assert.equal(sent.envelope.body.model, model)
+    if (protocol === 'openai.responses') assert.equal(sent.envelope.body.reasoning.effort, 'high')
+    assert.equal(sent.envelope.headers['x-codex-routing-hint'], `model=${model};tier=${tier}`)
+    assert.equal(sent.preflightMetadataPassthrough, early)
+    assert.equal(fx.args.logBag.usage.service_tier, tier)
+    assert.equal(fx.args.inbound.service_tier, 'flex')
+  }
+})
 
 for (const [name, toggle, previous, protocol = 'openai.responses'] of [
   ['default without routing', undefined, null],

@@ -617,6 +617,78 @@ unixTest('native handoff keeps flat slot login errors off the public stream', as
   assert.deepEqual(lines, [])
 })
 
+for (const metadata of ['codex.rate_limits', 'codex.response.metadata', 'response.metadata']) {
+  unixTest(`Codex forwards a complete ${metadata} frame before the upstream produces any content`, async (t) => {
+    let upstream
+    const events = []
+    let completeFrames = 0
+    let commits = 0
+    const fx = await fixture((req, res) => {
+      req.resume()
+      upstream = res
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      writeData(res, { type: 'response.created' })
+      res.write('event: response\n')
+      writeData(res, { type: metadata })
+      // Finish only after the consumer receives the metadata frame delimiter.
+      // The idle timeout fails the test if the gateway waits for generated output.
+    })
+    t.after(() => fx.close())
+    const result = await streamGoWorker({
+      exec: fx.exec,
+      requestPath: '/internal/v1/codex/responses',
+      envelope: { body: { input: [] }, stream: true },
+      preflightMetadataPassthrough: true,
+      idleTimeoutMs: 3000,
+      onCommit() {
+        commits++
+      },
+      onEvent(line) {
+        if (line.startsWith('data:')) events.push(JSON.parse(line.slice(5)).type)
+        if (line === '' && ++completeFrames === 2) {
+          writeData(upstream, { type: 'response.in_progress' })
+          writeData(upstream, { type: 'response.failed', response: { error: { code: 'upstream_error' } } })
+          upstream.end()
+        }
+      },
+    })
+    assert.deepEqual(events, ['response.created', metadata, 'response.in_progress', 'response.failed'])
+    assert.equal(result.nodeTiming.firstReleaseType, metadata)
+    assert.equal(result.ttftMs, null)
+    assert.equal(result.ok, false)
+    assert.equal(result.committed, true)
+    assert.equal(commits, 1)
+  })
+}
+
+unixTest('Codex preserves the pre-content failure boundary by default and for lifecycle-only streams', async (t) => {
+  for (const [passthrough, types] of [
+    [false, ['response.created', 'codex.rate_limits', 'response.metadata']],
+    [true, ['response.created', 'response.in_progress']],
+  ]) {
+    const fx = await fixture((req, res) => {
+      req.resume()
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      for (const type of types) writeData(res, { type })
+      writeData(res, { type: 'response.failed', response: { error: { code: 'rate_limit_exceeded' } } })
+      res.end()
+    })
+    t.after(() => fx.close())
+    const lines = []
+    const result = await streamGoWorker({
+      exec: fx.exec,
+      requestPath: '/internal/v1/codex/responses',
+      envelope: { body: { input: [] }, stream: true },
+      preflightMetadataPassthrough: passthrough,
+      onEvent: (line) => lines.push(line),
+    })
+    assert.deepEqual(lines, [])
+    assert.equal(result.ok, false)
+    assert.equal(result.committed, false)
+    assert.equal(result.ttftMs, null)
+  }
+})
+
 for (const eventType of ['response.completed', 'response.incomplete']) {
   unixTest(`Codex delivers ${eventType} without any assistant deltas`, async (t) => {
     const incomplete = eventType === 'response.incomplete'

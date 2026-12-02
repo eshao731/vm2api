@@ -66,6 +66,13 @@ function hasPriorityTier(row) {
   )
 }
 
+/** Fast is a service tier on the resolved model; publishing a -fast alias is optional. */
+export function supportsGptPriority(model) {
+  if (!loaded) loadGptModelPolicy()
+  const id = exactPolicyModelId(bareModelId(model))
+  return !!id && policy.models[id].enabled !== false && hasPriorityTier(policy.models[id])
+}
+
 /** Resolve the generated `<model>-fast` alias without treating it as a catalog id. */
 export function resolveGptFastAlias(model) {
   if (!loaded) loadGptModelPolicy()

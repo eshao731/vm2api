@@ -95,6 +95,8 @@
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
+    "force_fast_mode": false,
+    "preflight_metadata_passthrough": false,
     "websocket": { "enabled": true },
     "client_features": { "enabled": false },
     "analytics": { "enabled": false },

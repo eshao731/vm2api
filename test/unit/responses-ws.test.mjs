@@ -249,20 +249,7 @@ async function listenWithHandleProtocol(
   },
 ) {
   const routingFile = path.join(root, 'routing.json')
-  const codexRouting = {
-    websocket: { enabled: true },
-    upstream_transport: 'prefer_websocket',
-    clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
-    protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
-  }
-  fs.writeFileSync(
-    routingFile,
-    JSON.stringify({
-      websocket: { enabled: true },
-      pool: { fallback_wait_timeout_ms: 3000 },
-      codex: codexRouting,
-    }),
-  )
+  fs.writeFileSync(routingFile, JSON.stringify(routing))
   activeWsProjectRoot = root
   await sharedWsSchedulerRuntime.syncConfigNow('responses_ws_test')
   await sharedWsSchedulerRuntime.pushTelemetryNow()
@@ -305,6 +292,49 @@ async function listenWithHandleProtocol(
   })
   return listen({ routing, requireAuth, handleProtocol })
 }
+
+test('a WebSocket client receives enabled preflight metadata before the kernel generates output', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wsm-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeGptVm(root, 'vm-g')
+  const run = path.join(root, 'vms', 'vm-g', 'run')
+  fs.mkdirSync(run, { recursive: true })
+  fs.writeFileSync(path.join(run, 'internal.token'), 'test-token')
+  let upstream
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    if (req.url !== '/internal/v1/codex/responses') return json(res, 404, {})
+    upstream = res
+    writeSSEHeaders(res)
+    res.write('event: response\ndata: {"type":"response.metadata","marker":"from-kernel"}\n\n')
+  })
+  kernel.listen(path.join(run, 'codex-kernel.sock'))
+  await once(kernel, 'listening')
+  const live = await listenWithHandleProtocol(root, {
+    routing: { ...ENABLED, codex: { ...ENABLED.codex, preflight_metadata_passthrough: true } },
+    requestLog: { start: () => ({ request_id: 'ws-meta', t0: Date.now() }), finish() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), recordUsage() {}, release() {} },
+  })
+  let ws
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    ws = opened.ws
+    const first = nextFrame(ws)
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'hi' }))
+    assert.deepEqual(await first, { type: 'response.metadata', marker: 'from-kernel' })
+    const completed = nextFrame(ws, (frame) => frame.type === 'response.completed')
+    upstream.end(
+      'data: {"type":"response.completed","response":{"id":"resp_meta","status":"completed","output":[]}}\n\n',
+    )
+    assert.equal((await completed).response.id, 'resp_meta')
+  } finally {
+    upstream?.destroy()
+    ws?.terminate()
+    await live.close()
+    await new Promise((resolve) => kernel.close(resolve))
+  }
+})
 
 test('a terminal SSE event without a final newline reaches the WebSocket client', async () => {
   const live = await listen({

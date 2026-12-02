@@ -801,6 +801,8 @@ test('persistRoutingPatch round-trips websocket gates and analytics', async () =
       codex: {
         websocket: { enabled: false },
         upstream_transport: 'http',
+        force_fast_mode: true,
+        preflight_metadata_passthrough: true,
         user_agent: 'codex_cli_rs/9.9.9 (linux x86_64)',
         client_features: { enabled: true },
         analytics: { enabled: true },
@@ -817,6 +819,15 @@ test('persistRoutingPatch round-trips websocket gates and analytics', async () =
     assert.equal(loaded.websocket.enabled, false)
     assert.equal(loaded.codex.analytics.enabled, true)
     assert.equal(loaded.codex.upstream_transport, 'http')
+    assert.equal(loaded.codex.force_fast_mode, true)
+    assert.equal(loaded.codex.preflight_metadata_passthrough, true)
+    await runtime.persistRoutingPatch({ codex: { force_fast_mode: false } })
+    const updated = runtimeFor(routingFile).loadRoutingConfig().codex
+    assert.equal(updated.force_fast_mode, false)
+    assert.equal(updated.preflight_metadata_passthrough, true)
+    for (const key of ['force_fast_mode', 'preflight_metadata_passthrough']) {
+      await assert.rejects(runtime.persistRoutingPatch({ codex: { [key]: 'false' } }), { code: `invalid_codex_${key}` })
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

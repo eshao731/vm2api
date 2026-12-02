@@ -20,6 +20,8 @@ export const DEFAULT_CODEX_ROUTING = Object.freeze({
   catalog_client_version: 'auto',
   user_agent: DEFAULT_CODEX_USER_AGENT,
   upstream_transport: 'prefer_websocket',
+  force_fast_mode: false,
+  preflight_metadata_passthrough: false,
   websocket: { enabled: true },
   client_features: { enabled: false },
   analytics: { enabled: false },
@@ -88,6 +90,11 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (!Object.prototype.hasOwnProperty.call(body, 'codex')) return
   if (!asObject(body.codex)) throw typedError('codex 必须是对象', 'invalid_codex_websocket')
   const codex = body.codex
+  for (const key of ['force_fast_mode', 'preflight_metadata_passthrough']) {
+    if (Object.hasOwn(codex, key) && typeof codex[key] !== 'boolean') {
+      throw typedError(`codex.${key} 必须是布尔`, `invalid_codex_${key}`)
+    }
+  }
   if (
     Object.prototype.hasOwnProperty.call(codex, 'skip_session_gate') &&
     typeof codex.skip_session_gate !== 'boolean'
@@ -170,6 +177,8 @@ export function normalizeCodexRouting(raw = {}) {
         : 'auto',
     user_agent: normalizeUserAgent(src.user_agent),
     upstream_transport: normalizeUpstreamTransport(src.upstream_transport),
+    force_fast_mode: src.force_fast_mode === true,
+    preflight_metadata_passthrough: src.preflight_metadata_passthrough === true,
     websocket: normalizeEnabledToggle(src.websocket, true),
     client_features: normalizeEnabledToggle(src.client_features, false),
     analytics: normalizeEnabledToggle(src.analytics, false),

@@ -75,7 +75,7 @@ import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
-import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
+import { isImageToolModelEnabled, resolveGptFastAlias, supportsGptPriority } from './gpt-model-policy.mjs'
 import { sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
@@ -860,6 +860,9 @@ export async function handleCodexProtocol({
       },
     })
   }
+  if (codex.force_fast_mode && supportsGptPriority(converted.body.model)) {
+    converted.body = { ...converted.body, service_tier: 'priority' }
+  }
   applyOpenaiWashLog(logBag, {
     inboundPath: ctx.path,
     inboundProtocol: protocol,
@@ -1367,6 +1370,8 @@ export async function handleCodexProtocol({
             redactionSession: String(req.headers?.['x-session-id'] || inboundSession.session_id || ''),
             gatewayRequestId: res?._kinRequestId || null,
             onInterruptReady: req?._onCodexInterruptReady,
+            preflightMetadataPassthrough:
+              codex.preflight_metadata_passthrough && stream && protocol === 'openai.responses',
             body: outboundBody,
             envelope: {
               body: outboundBody,
