@@ -1136,3 +1136,90 @@ test('Responses history: disabled by default; opt-in filters only gateway-marked
   assert.equal(fx.res.statusCode, 200)
   assert.equal(mixed.input[pure.input.length], marked)
 })
+
+test('Codex forwards full foreign messages and mislabeled plaintext agent tasks in one hop without changing the source history', async (t) => {
+  const id = 'item_a856c42142ce32ff6ca91e91'
+  const content = [{ type: 'output_text', text: 'history' }]
+  const opaque = { type: 'encrypted_content', encrypted_content: 'gAAAAsyntheticOpaque' }
+  const parts = [
+    { type: 'encrypted_content', encrypted_content: 'Return OK' },
+    opaque,
+    { type: 'encrypted_content', encrypted_content: '请保留这条子任务。' },
+  ]
+  const input = [
+    { type: 'message', id, role: 'assistant', phase: 'commentary', status: 'completed', content },
+    { type: 'agent_message', id: 'amsg_fixture', author: 'parent', recipient: 'child', content: parts },
+    { type: 'function_call', id: 'item_tool', call_id: 'call_a', name: 'lookup', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call_a', output: 'ok' },
+  ]
+  const source = structuredClone(input)
+  const sent = []
+  const fx = fixture(t, {
+    body: { input },
+    hop: async ({ body }) => {
+      sent.push(body.input)
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  const { id: _foreignId, ...message } = input[0]
+  assert.deepEqual(sent, [
+    [
+      message,
+      {
+        ...input[1],
+        content: [
+          { type: 'input_text', text: 'Return OK' },
+          opaque,
+          { type: 'input_text', text: '请保留这条子任务。' },
+        ],
+      },
+      ...input.slice(2),
+    ],
+  ])
+  assert.deepEqual(input, source)
+  assert.deepEqual(fx.args.logBag.hop_meta.responses_replay_repair, { message_ids_omitted: 1, agent_parts_retyped: 2 })
+})
+
+test('foreign ID repair respects references and skips incomplete messages; opaque agent parts stay opaque', async () => {
+  const { repairCodexReplay } = await import('../../src/lib/protocol/responses-replay.mjs')
+  const message = (id, fields = {}) => ({ type: 'message', id, role: 'assistant', content: 'text', ...fields })
+  const untouched = [
+    message('item_ref'),
+    { type: 'item_reference', id: 'item_ref' },
+    message('item_bare'),
+    { id: 'item_bare' },
+    message('item_pointer'),
+    { type: 'future_item', nested: [{ item_id: 'item_pointer' }] },
+    message('item_duplicate'),
+    message('item_duplicate'),
+    message('msg_native'),
+    message('item_pending', { status: 'in_progress' }),
+    message('item_empty', { content: [] }),
+    message('item_unknown', { encrypted_content: 'opaque' }),
+    { type: 'reasoning', id: 'item_r', encrypted_content: 'Return OK' },
+    {
+      type: 'agent_message',
+      content: [
+        ...[
+          'gAAAAopaque',
+          'YWJjZA==',
+          'YWJj\r\nZA==',
+          'eyJ.test.sig',
+          'enc_prefixed token',
+          'YWJj ZA==',
+          'bG9y ZW0g aXBz',
+          'opaque-token',
+          '',
+        ].map((encrypted_content) => ({ type: 'encrypted_content', encrypted_content })),
+        { type: 'encrypted_content', encrypted_content: 'Return OK', text: 'conflict' },
+      ],
+    },
+  ]
+  assert.equal(repairCodexReplay({ input: untouched }), null)
+  assert.equal(repairCodexReplay({ input: [message('item_outer')], metadata: { pointer: 'item_outer' } }), null)
+  const fixed = repairCodexReplay({ input: [...untouched, message('item_free')] })
+  assert.deepEqual(fixed.body.input.slice(0, -1), untouched)
+  assert.equal(Object.hasOwn(fixed.body.input.at(-1), 'id'), false)
+  assert.equal(repairCodexReplay(fixed.body), null)
+})

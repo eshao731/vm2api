@@ -26,3 +26,94 @@ export function codexViewOfResponsesHistory(body) {
   if (!enabled() || !Array.isArray(body?.input) || !body.input.some(opaqueGeminiItem)) return body
   return { ...body, input: body.input.filter((item) => !opaqueGeminiItem(item)) }
 }
+
+const messageFields = new Set(['type', 'role', 'content', 'id', 'status', 'phase'])
+const messageRoles = new Set(['assistant', 'user', 'system', 'developer'])
+
+function replayableMessageWithForeignId(item) {
+  if (
+    typeof item?.id !== 'string' ||
+    !/^item_[A-Za-z0-9_-]+$/.test(item.id) ||
+    (item.type !== undefined && item.type !== 'message') ||
+    !messageRoles.has(item.role) ||
+    (item.status !== undefined && item.status !== 'completed') ||
+    !Object.keys(item).every((key) => messageFields.has(key))
+  )
+    return false
+  const text = (s) => typeof s === 'string' && s.trim().length > 0
+  return (
+    text(item.content) ||
+    (Array.isArray(item.content) &&
+      item.content.length > 0 &&
+      item.content.every((p) => (p?.type === 'input_text' || p?.type === 'output_text') && text(p.text)))
+  )
+}
+
+// Count exact uses in the complete body, including nested item pointers, bare
+// references and duplicate declarations. Only the declaring occurrence is safe.
+function foreignMessageIdUses(body) {
+  const uses = new Map()
+  for (const item of body.input) if (replayableMessageWithForeignId(item)) uses.set(item.id, 0)
+  if (uses.size === 0) return uses
+  const stack = [body]
+  while (stack.length) {
+    const obj = stack.pop()
+    for (const value of Object.values(obj)) {
+      if (typeof value === 'string' && value.startsWith('item_') && uses.has(value)) {
+        uses.set(value, uses.get(value) + 1)
+      } else if (value && typeof value === 'object') stack.push(value)
+    }
+  }
+  return uses
+}
+
+function clearlyPlainAgentText(value) {
+  if (typeof value !== 'string' || /[^\S\r\n\t ]/u.test(value) || /[\p{Cs}\p{Cf}]/u.test(value)) return false
+  const s = value.trim()
+  if (!s || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(value) || /^(?:gAAAA|eyJ|enc_|-----BEGIN)/.test(s))
+    return false
+  // Reject common encodings and wrapped blobs. For ambiguous ASCII-only
+  // values require at least one ordinary word, not mixed-case encoded chunks.
+  if (/^[A-Za-z0-9+/=_\s-]+$/.test(s) && (/[=+/_]|[\r\n]/.test(s) || !/\b[A-Z]?[a-z]{2,15}\b/.test(s))) return false
+  return /(?=[^\x00-\x7f])\p{L}/u.test(s) || (s.includes(' ') && /\p{L}/u.test(s) && /\S\s+\S/u.test(s))
+}
+
+// Only the Codex-facing copy is repaired. Never drop an opaque agent task,
+// turn a reference into an empty item, or mutate the request used for failover.
+export function repairCodexReplay(body) {
+  if (!Array.isArray(body?.input)) return null
+  const uses = foreignMessageIdUses(body)
+  let input
+  let messageIds = 0
+  let agentParts = 0
+  for (const [i, item] of body.input.entries()) {
+    let next = item
+    if (uses.get(item?.id) === 1) {
+      const { id, ...message } = item
+      next = message
+      messageIds++
+    } else if (item?.type === 'agent_message' && Array.isArray(item.content)) {
+      let content
+      for (const [j, part] of item.content.entries()) {
+        if (
+          part?.type !== 'encrypted_content' ||
+          Object.hasOwn(part, 'text') ||
+          !clearlyPlainAgentText(part.encrypted_content)
+        )
+          continue
+        const { encrypted_content, ...rest } = part
+        content ??= item.content.slice()
+        content[j] = { ...rest, type: 'input_text', text: encrypted_content }
+        agentParts++
+      }
+      if (content) next = { ...item, content }
+    }
+    if (next !== item) {
+      input ??= body.input.slice()
+      input[i] = next
+    }
+  }
+  return input
+    ? { body: { ...body, input }, counts: { message_ids_omitted: messageIds, agent_parts_retyped: agentParts } }
+    : null
+}
