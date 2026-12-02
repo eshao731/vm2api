@@ -121,7 +121,7 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 }
 
 function HealthCard({ vm }: { vm: Vm }) {
-  const [range, setRange] = useState<VmHealthRange>('24h')
+  const [range, setRange] = useState<VmHealthRange>('1h')
   const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
   const slotMin = q.data?.slot_min ?? 0
   const slots = slotMin ? HEALTH_RANGE_MINUTES[range] / slotMin : 0
