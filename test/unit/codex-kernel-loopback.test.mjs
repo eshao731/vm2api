@@ -106,7 +106,7 @@ function nextFrame(ws, predicate = () => true, timeoutMs = 4000) {
   })
 }
 
-function writeLoopbackVm(root, id, token) {
+function writeLoopbackVm(root, id, token, policy = {}) {
   const runDir = path.join(root, 'vms', id, 'run')
   fs.mkdirSync(runDir, { recursive: true })
   fs.mkdirSync(path.join(root, 'vms', id, 'cli-home'), { recursive: true })
@@ -118,6 +118,7 @@ function writeLoopbackVm(root, id, token) {
       name: id,
       platform: 'openai',
       family: 'codex',
+      policy,
       schedulable: true,
       status: 'running',
       has_token: true,
@@ -177,6 +178,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   skip: CAN_RUN_LOOPBACK ? false : 'Linux + compiled bin/kin-codex-kernel & bin/kin-scheduler required',
 }, async (t) => {
   const httpSeen = []
+  let holdTurn
   const wsConnections = []
   const wsReceivedMessages = []
 
@@ -189,6 +191,8 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       const parsed = JSON.parse(bodyBuf.toString('utf8'))
       const idx = httpSeen.length + 1
       httpSeen.push({ encoding, parsed, userAgent: String(req.headers['user-agent'] || '') })
+
+      if (holdTurn) await holdTurn(req.headers, parsed)
 
       const sse = [
         `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: `resp_http_${idx}`, output: [] } })}\n\n`,
@@ -344,7 +348,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   const rootHttp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-loopback-http-'))
   t.after(() => fs.rmSync(rootHttp, { recursive: true, force: true }))
   const tokenHttp = 'tok-loop-http'
-  const vmHttp = writeLoopbackVm(rootHttp, 'gpt-loop', tokenHttp)
+  const vmHttp = writeLoopbackVm(rootHttp, 'gpt-loop', tokenHttp, { maxConcurrency: 3, concurrencyOverride: true })
   fs.writeFileSync(
     vmHttp.configPath,
     JSON.stringify({
@@ -386,7 +390,8 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await sharedSched.pushTelemetryNow()
   await sharedSched.unrestNode(formatNodeKey('codex_vm', 'gpt-loop')).catch(() => {})
 
-  const runHttpTurn = async (input, codexOverrides = {}) => {
+  const runHttpTurn = async (input, codexOverrides = {}, request = {}, bodyFields = {}) => {
+    const body = { model: 'gpt-5.4', stream: false, input, ...bodyFields }
     const logBag = {}
     const headerMap = {}
     const chunks = []
@@ -403,11 +408,16 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       end() {},
     }
     await handleCodexProtocol({
-      req: { headers: {}, apiKeyKind: 'master' },
+      req: {
+        headers: {},
+        apiKeyKind: 'master',
+        receivedJsonBytes: Buffer.byteLength(JSON.stringify(body)),
+        ...request,
+      },
       res,
       protocol: 'openai.responses',
-      ctx: { body: { model: 'gpt-5.4', stream: false, input } },
-      inbound: { model: 'gpt-5.4', stream: false, input },
+      ctx: { body },
+      inbound: body,
       logBag,
       stats: { errors: 0, requests: 0, by_route: {} },
       json(_res, status, body) {
@@ -490,6 +500,73 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   assert.match(httpSeen[2].userAgent, /^codex-tui\//, 'returning to auto UA must restore kernel built-in identity')
   assert.equal(h3.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]?.uds_packed?.cacheMissRetried, true)
   assert.equal(httpSeen.length, 3, '409 UDS miss retry must happen locally without double-sending to upstream')
+  await t.test('three HTTP turns on one account and thread overlap up to the configured account capacity', async () => {
+    const arrived = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const observed = []
+    holdTurn = (headers, body) => {
+      observed.push({ headers, body })
+      if (observed.length === 3) arrived.resolve()
+      return release.promise
+    }
+    const thread = '11111111-1111-4111-8111-111111111111'
+    const routing = {
+      upstream_transport: 'prefer_websocket',
+      concurrent_http_key_ids: ['channel53'],
+      execution_lane_key_ids: ['channel53'],
+    }
+    const request = {
+      headers: { 'session-id': thread, 'thread-id': thread, 'x-kin-queue': 'off' },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'channel53', group_type: 'all' },
+    }
+    const turn = (n, extra = {}) =>
+      runHttpTurn([{ type: 'message', id: 'msg_history', role: 'user', content: 'turn-' + n }], routing, request, {
+        prompt_cache_key: thread,
+        store: false,
+        ...extra,
+      })
+    const inFlight = [turn(1), turn(2), turn(3, { previous_response_id: 'resp_http_3' })]
+    let timer
+    try {
+      await Promise.race([
+        arrived.promise,
+        ...inFlight.map((p) =>
+          p.then((r) => {
+            throw new Error(
+              'request ended before three reached upstream: ' +
+                JSON.stringify([r.res.statusCode, r.res.body?.error?.code]),
+            )
+          }),
+        ),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('only ' + observed.length + ' requests reached upstream')), 4000)
+        }),
+      ])
+      assert.equal(new Set(observed.map((o) => o.headers.authorization)).size, 1)
+      assert.ok(observed[0].headers.authorization)
+      for (const field of [(o) => o.headers['session-id'] || o.headers.session_id, (o) => o.body.prompt_cache_key]) {
+        assert.ok(field(observed[0]))
+        assert.equal(new Set(observed.map(field)).size, 1)
+      }
+      assert.equal(observed.filter((o) => o.body.previous_response_id === 'resp_http_3').length, 1)
+      const excess = await turn(4)
+      assert.equal(excess.logBag.error_code, 'pool_exhausted')
+      assert.equal(observed.length, 3)
+    } finally {
+      clearTimeout(timer)
+      holdTurn = null
+      release.resolve()
+      await Promise.allSettled(inFlight)
+    }
+    const turns = await Promise.all(inFlight)
+    assert.deepEqual(
+      turns.map((r) => [r.res.statusCode, r.logBag.hop_meta.codex_execution.lane]),
+      Array(3).fill([200, 'account_capacity']),
+    )
+    assert.equal(new Set(turns.map((r) => r.res.body.id)).size, 3)
+    assert.equal((await turn(5)).res.statusCode, 200)
+  })
   await kernelHttp.stop()
   kernelHttp = null
 

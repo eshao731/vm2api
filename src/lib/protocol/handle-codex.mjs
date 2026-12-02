@@ -1004,14 +1004,21 @@ export async function handleCodexProtocol({
   const useGoEgress =
     pfMode === 'go' &&
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
-  const laneScope =
-    protocol === 'openai.responses' &&
-    req.apiKeyKind === 'managed' &&
-    codex.execution_lane_key_ids.includes(req.apiKeyRecord?.id)
+  const managedResponses = protocol === 'openai.responses' && req.apiKeyKind === 'managed'
+  const keyId = req.apiKeyRecord?.id
+  // WebSocket frames also call this handler as openai.responses. Their connection
+  // owns its replay state; only independent inbound HTTP exchanges use this policy.
+  const concurrentHttp =
+    managedResponses &&
+    !req._responsesWsReplay &&
+    !req._responsesWsChainSessionId &&
+    codex.concurrent_http_key_ids.includes(keyId)
+  const laneScope = managedResponses && codex.execution_lane_key_ids.includes(keyId)
+  const scopedSession = concurrentHttp || laneScope
   // A forwarded child Thread-Id is a local lane, not a replacement for
   // the existing root cache key. Retain all higher-priority caller identities.
   const threadFallback =
-    laneScope &&
+    scopedSession &&
     (req.headers?.['thread-id'] || rawLaneBody?.thread_id) &&
     rawLaneBody?.prompt_cache_key &&
     !req.headers?.['session-id'] &&
@@ -1061,8 +1068,8 @@ export async function handleCodexProtocol({
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
   let lane = null
-  let admissionReason = 'lane_not_enabled'
-  if (laneScope) {
+  let admissionReason = concurrentHttp ? 'account_capacity' : 'lane_not_enabled'
+  if (!concurrentHttp && laneScope) {
     let reason
     for (const candidate of [rawLaneBody, inbound, body, converted.body]) {
       reason = codexContinuationReason(req, candidate)
@@ -1095,10 +1102,11 @@ export async function handleCodexProtocol({
     sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
     sessionIdSource: effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: !laneScope && Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: !scopedSession && Boolean(effectiveIdentity?.isEphemeralProbe),
     ...(lane ? { codexExecutionLane: lane } : {}),
-    // Previous-response continuations must retain FIFO ordering on every attempt.
-    ...(codex.skip_session_gate && !laneScope && !body?.previous_response_id && !inboundSession.previous_response_id
+    // HTTP capacity mode retains the real session key and ordinary lease accounting.
+    ...(concurrentHttp ||
+    (codex.skip_session_gate && !laneScope && !body?.previous_response_id && !inboundSession.previous_response_id)
       ? { skipSessionGate: true }
       : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
@@ -1171,11 +1179,11 @@ export async function handleCodexProtocol({
     }
 
     const sibling = acquired.explain?.session_gate?.same_account_sibling === true
-    if (laneScope)
+    if (scopedSession)
       logBag.hop_meta = {
         ...logBag.hop_meta,
         codex_execution: {
-          lane: lane ? (lane === 'cache' ? 'cache' : 'named') : 'strict',
+          lane: concurrentHttp ? 'account_capacity' : lane ? (lane === 'cache' ? 'cache' : 'named') : 'strict',
           sibling,
           wait_ms: acquired.session_gate_wait_ms ?? null,
         },
@@ -1414,7 +1422,7 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
-      if (laneScope) {
+      if (scopedSession) {
         delete outboundBody.stream_id
         delete outboundBody.thread_id
         delete outboundBody.session_id
@@ -1482,7 +1490,8 @@ export async function handleCodexProtocol({
               session,
               options: {
                 ...codexKernelRequestOptions(routing, vm),
-                ...(sibling ? { upstream_transport: 'http' } : {}),
+                // A pooled upstream WS has a single turn in flight for the same session.
+                ...(concurrentHttp || sibling ? { upstream_transport: 'http' } : {}),
                 installation_id: written?.installationId,
                 ...(wsReplay ? { ws_replay: wsReplay } : {}),
               },

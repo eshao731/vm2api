@@ -1592,3 +1592,43 @@ test('normal usage logs distinguish FIFO admission decisions and pool exclusions
     assert.doesNotMatch(JSON.stringify(fx.res.body), /PRIVATE-|strict_holder|missing_thread|capacity_full/)
   }
 })
+
+test('capacity routing uses the managed HTTP key and preserves continuation and tool identity', async (t) => {
+  for (const [kind, id, replay, active] of [
+    ['managed', 'channel53', false, true],
+    ['managed', 'other', false, false],
+    ['master', 'channel53', false, false],
+    ['managed', 'channel53', true, false],
+  ]) {
+    let sent
+    const fx = fixture(t, {
+      headers: { 'thread-id': 'same', 'x-kin-concurrent-http': 'true' },
+      body: {
+        prompt_cache_key: 'root',
+        previous_response_id: 'resp_parent',
+        input: [{ type: 'function_call_output', call_id: 'call_tool', output: 'result' }],
+      },
+      hop: async ({ envelope }) => {
+        sent = envelope
+        return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+      },
+    })
+    Object.assign(fx.args.req, {
+      apiKeyKind: kind,
+      apiKeyRecord: { id, group_type: 'all' },
+      ...(replay && { _responsesWsReplay: {} }),
+    })
+    fx.args.routing.codex = { concurrent_http_key_ids: ['channel53'], execution_lane_key_ids: ['channel53'] }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired[0].skipSessionGate === true, active)
+    assert.equal(sent.options.upstream_transport, active ? 'http' : 'prefer_websocket')
+    if (active) {
+      assert.equal(fx.acquired[0].sessionId, 'root')
+      assert.equal(fx.acquired[0].codexExecutionLane, undefined)
+      assert.equal(fx.acquired[0].isEphemeralProbe, false)
+      assert.equal(sent.body.previous_response_id, 'resp_parent')
+      assert.equal(sent.body.input[0].call_id, 'call_tool')
+    }
+  }
+})

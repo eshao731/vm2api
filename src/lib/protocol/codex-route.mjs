@@ -14,6 +14,7 @@ export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'htt
 export const DEFAULT_CODEX_ROUTING = Object.freeze({
   enabled: true,
   skip_session_gate: false,
+  concurrent_http_key_ids: [],
   execution_lane_key_ids: [],
   execution_lane_raw_body_key_ids: [],
   official_passthrough: true,
@@ -92,7 +93,7 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (!Object.prototype.hasOwnProperty.call(body, 'codex')) return
   if (!asObject(body.codex)) throw typedError('codex 必须是对象', 'invalid_codex_websocket')
   const codex = body.codex
-  for (const key of ['execution_lane_key_ids', 'execution_lane_raw_body_key_ids']) {
+  for (const key of ['execution_lane_key_ids', 'execution_lane_raw_body_key_ids', 'concurrent_http_key_ids']) {
     if (
       Object.hasOwn(codex, key) &&
       (!Array.isArray(codex[key]) || codex[key].some((id) => typeof id !== 'string' || !id.trim() || id !== id.trim()))
@@ -180,6 +181,9 @@ export function normalizeCodexRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     skip_session_gate: src.skip_session_gate === true,
+    concurrent_http_key_ids: Array.isArray(src.concurrent_http_key_ids)
+      ? src.concurrent_http_key_ids.filter((id) => typeof id === 'string' && id.trim() === id && id.length > 0)
+      : [],
     execution_lane_key_ids: Array.isArray(src.execution_lane_key_ids)
       ? src.execution_lane_key_ids.filter((id) => typeof id === 'string' && id.trim())
       : [],

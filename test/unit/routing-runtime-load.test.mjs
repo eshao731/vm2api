@@ -82,16 +82,19 @@ test('Codex SessionGate config persists partial patches and reloads live', async
   assert.equal(result.status, 400)
   assert.equal(result.body.error.code, 'invalid_codex_skip_session_gate')
   for (const toggle of [true, false]) {
-    patch = { codex: { skip_session_gate: toggle } }
+    const keys = toggle ? ['channel53'] : []
+    patch = { codex: { skip_session_gate: toggle, concurrent_http_key_ids: keys } }
     await handlePanel({ method: 'PUT' }, {}, url)
     assert.equal(result.status, 200)
     assert.equal(result.body.data.codex.skip_session_gate, toggle)
     assert.equal(routingConfig.codex.skip_session_gate, toggle)
     assert.equal(routingConfig.codex.user_agent, 'test-client')
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).codex.skip_session_gate, toggle)
+    assert.deepEqual(runtime.loadRoutingConfig().codex.concurrent_http_key_ids, keys)
     assert.equal(runtime.loadRoutingConfig().codex.skip_session_gate, toggle)
     await handlePanel({ method: 'GET' }, {}, url)
     assert.equal(result.status, 200)
+    assert.deepEqual(result.body.data.codex.concurrent_http_key_ids, keys)
     assert.equal(result.body.data.codex.skip_session_gate, toggle)
     await runtime.persistRoutingPatch({ codex: { user_agent: 'test-client' } })
     assert.equal(routingConfig.codex.skip_session_gate, toggle)

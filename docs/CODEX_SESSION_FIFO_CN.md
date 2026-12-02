@@ -10,14 +10,12 @@
 
 ## vm2api：同账号调度
 
-一起发布 vm2api Node 服务和同版本 Rust `kin-scheduler`。保持 `codex.skip_session_gate:false`，仅把渠道 53 的**独享托管密钥记录 ID** 加入 `codex.execution_lane_key_ids`。不填写 Bearer 密钥。两个执行通道名单均默认空；只改 New API 的设置不会启用新版调度器。
+对渠道 53 的 HTTP Responses 请求，将渠道的**独享托管密钥记录 ID** 加入 `codex.concurrent_http_key_ids`（默认为空）。保留 `codex.skip_session_gate:false`。此设置优先于旧的 `execution_lane_key_ids`，可以通过面板路由 API 热更新。
 
-- 渠道 53 使用标准转换：不同的明确线程可以共享同一个根会话；同一线程串行，只有缓存键、没有明确线程时仍然排队。客户端不能通过自己添加某个请求头把请求声明为原始请求。
-- 仅对另行验证为完整原始请求体的直连入口，可以把其独享密钥 ID 同时加入 `codex.execution_lane_raw_body_key_ids`。这才允许使用顶层流 ID，以及只有缓存键的独立请求在等候两秒后借用同账号的另一个槽。不要将当前使用标准转换的渠道 53 加入这个名单。
-- 两种模式都要求 HTTP Responses、显式 `store:false`、不超过 4 MiB 的完整文本输入。续写、工具结果、turn state、WS 重放、身份冲突及无法确认的输入保留严格 FIFO。不同的线程不会改变根会话的上游缓存键。调度器只允许队首请求借同一已绑定账号的一个槽，最多两条在途；账号不足或有其他限额时继续排队。
+同一会话、同一线程的每个 HTTP 请求分别申请账号租约，并通过独立的 HTTP 请求访问上游。历史消息 ID、工具结果和 `previous_response_id` 都可并发提交。请求保留原有的缓存键、会话关联和续写引用。调用方如果需要引用上一条响应，必须先取得其 ID。账号并发上限、额度、可用节点和其他资源限制照常生效。原生 WebSocket 连接继续按其协议处理帧。
 
 ## 验证与回滚
 
-验证普通请求从渠道 53 到达 vm2api 后是否带有原生线程头。启用新版调度后，在同一根会话用两个不同的线程发送独立请求，检查 `hop_meta.codex_execution` 的 `lane`、`sibling`、`wait_ms`；同一线程、工具回复和带 `previous_response_id` 的请求不得重叠。按该渠道独享密钥统计 `session_queue_timeout / 请求数`，与上游配额错误分开统计。
+使用同一账号、同一会话、同一线程，让第一条请求保持在途并发送后续请求，检查它们能否同时到达上游。对渠道独享密钥检查 `hop_meta.codex_execution.lane=account_capacity`。将 `session_queue_timeout`、`pool_exhausted` 和上游返回的 429 分别统计。
 
-如需回滚 New API，只恢复变更前的 `header_override`，保留其他渠道字段并等待缓存同步。若已在 vm2api 启用了名单，先移除相应密钥 ID，使新请求恢复严格队列；无需清除缓存或粘性绑定。
+从 `concurrent_http_key_ids` 移除该密钥后，新请求立即恢复原有路由策略。若该密钥仍在 `execution_lane_key_ids` 中，旧策略只允许特定的独立请求借用同一账号的第二个槽，带历史消息 ID 的请求仍会进入 FIFO。
