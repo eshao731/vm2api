@@ -265,6 +265,7 @@ export function geminiSlot(
           window_7d_tokens: usage.window_7d_tokens,
           total_cost: usage.total_cost,
           total_tokens: usage.total_tokens,
+          health_1h: usage.health_1h,
           health_24h: usage.health_24h,
         }
       : {}),

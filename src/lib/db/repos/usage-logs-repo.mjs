@@ -1630,12 +1630,27 @@ export class UsageLogsRepo {
     events,
     fiveById,
     sevenById,
-    health,
+    healthRows,
     window5hFallback,
     window7dFallback,
     coverage,
   }) {
     const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
+    // Reuse the day of SLA rows already read for billing. The minute strip is
+    // keyed by VM across accounts, just like the expanded per-VM health route.
+    const health = this._formatHealthBuckets(healthRows, {
+      now,
+      slots: 48,
+      slotMs: 30 * 60_000,
+      start: now - 86_400_000,
+    })
+    const hourByVm = this._formatHealthBuckets(healthRows, {
+      now,
+      slots: 60,
+      slotMs: 60_000,
+      start: now - 3_600_000,
+      byVm: true,
+    })
     const bySlot = new Map()
     const lifetime = new Map((lifetimeRows || []).map((row) => [row.account_id, { ...row }]))
     for (const { lifetime_account_id, ...row } of allAccountRows) {
@@ -1756,6 +1771,7 @@ export class UsageLogsRepo {
       window_7d: window7d,
       total,
       accounts,
+      health_1h_by_vm: Object.fromEntries(hourByVm),
       lifetime_accounts: [...lifetime.values()],
     }
   }
@@ -1790,7 +1806,7 @@ export class UsageLogsRepo {
     const events = aligned ? this._costEventsSince(eventsSince) : null
     const fiveById = aligned ? null : new Map(this.costByAccount({ since: fiveHStart }).map((a) => [keyOf(a), a]))
     const sevenById = aligned ? null : new Map(this.costByAccount({ since: sevenDStart }).map((a) => [keyOf(a), a]))
-    const health = this.healthBuckets({ now })
+    const healthRows = this.db.prepare(this._healthBucketsSql(false)).all(new Date(now - 86_400_000).toISOString())
     const window5hFallback = aligned ? null : this._costSelect('WHERE created_at >= ?', [fiveHStart])
     const window7dFallback = aligned ? null : this._costSelect('WHERE created_at >= ?', [sevenDStart])
     const coverage = this.logCoverageStart()
@@ -1806,7 +1822,7 @@ export class UsageLogsRepo {
       events,
       fiveById,
       sevenById,
-      health,
+      healthRows,
       window5hFallback,
       window7dFallback,
       coverage,
@@ -1868,7 +1884,6 @@ export class UsageLogsRepo {
       window5hFallback = this._formatCostSelectRow(w5Row)
       window7dFallback = this._formatCostSelectRow(w7Row)
     }
-    const health = this._formatHealthBuckets(healthRows, { now, slots: 48, slotMs, start: healthStart, vmId: null })
     const parseSetting = (row) => {
       try {
         return row ? JSON.parse(row.value) : null
@@ -1898,7 +1913,7 @@ export class UsageLogsRepo {
       events,
       fiveById,
       sevenById,
-      health,
+      healthRows,
       window5hFallback,
       window7dFallback,
       coverage,
@@ -1959,14 +1974,15 @@ export class UsageLogsRepo {
     `
   }
 
-  _formatHealthBuckets(rows, { now, slots, slotMs, start, vmId = null }) {
+  _formatHealthBuckets(rows, { now, slots, slotMs, start, byVm = false }) {
     const out = new Map()
     for (const row of rows || []) {
       if (!row.success && !row.errors) continue
       const at = Date.parse(row.created_at)
       if (!Number.isFinite(at) || at < start || at > now) continue
       const i = Math.min(slots - 1, Math.floor((at - start) / slotMs))
-      const key = vmId ? String(vmId) : row.account_id + '\0' + (row.vm_id || '')
+      if (byVm && !row.vm_id) continue
+      const key = byVm ? String(row.vm_id) : row.account_id + '\0' + (row.vm_id || '')
       let buckets = out.get(key)
       if (!buckets) {
         buckets = Array.from({ length: slots }, () => [0, 0])
@@ -1985,7 +2001,7 @@ export class UsageLogsRepo {
     const rows = this.db
       .prepare(this._healthBucketsSql(Boolean(vmId)))
       .all(...(vmId ? [sinceIso, String(vmId)] : [sinceIso]))
-    return this._formatHealthBuckets(rows, { now, slots, slotMs, start, vmId })
+    return this._formatHealthBuckets(rows, { now, slots, slotMs, start, byVm: Boolean(vmId) })
   }
 
   /** Failed requests for one slot since `since`, grouped by error code, most frequent first. */

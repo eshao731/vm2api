@@ -584,6 +584,32 @@ test('one-hour VM health separates adjacent minutes and excludes older requests 
   }
 })
 
+test('list minute buckets match expanded VM health across accounts on sync and async billing reads', async () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-11-15T12:00:37Z')
+    const at = (seconds) => new Date(now - seconds * 1000).toISOString()
+    seed(repo, [
+      { vm_id: 'vm-a', account_id: 'a', status: 500, created_at: at(3601) },
+      { vm_id: 'vm-a', account_id: 'a', status: 200, created_at: at(3600) },
+      { vm_id: 'vm-a', account_id: 'b', status: 502, created_at: at(3) },
+      { vm_id: 'vm-b', account_id: 'a', status: 200, created_at: at(1) },
+    ])
+    for (const data of [repo.billingStats({ now }), await repo.billingStatsAsync({ now })]) {
+      const hour = data.health_1h_by_vm
+      assert.equal(hour['vm-a'].length, 60)
+      assert.deepEqual(hour['vm-a'][0], [1, 0])
+      assert.deepEqual(hour['vm-a'][59], [0, 1])
+      for (const id of ['vm-a', 'vm-b']) {
+        assert.deepEqual(hour[id], vmRequestHealth(repo, id, '1h', now).buckets)
+      }
+    }
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('billingStats attaches health_24h per account row', () => {
   const { dir, db, repo } = freshDb()
   try {

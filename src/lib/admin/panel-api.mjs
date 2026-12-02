@@ -3225,6 +3225,8 @@ function stampVmBilling(vms, billing, accounts) {
   const lifetime = billing.lifetime_accounts && new Map(billing.lifetime_accounts.map((row) => [row.account_id, row]))
   for (const vm of vms || []) {
     applyCostFields(vm, lookupBilling(index, vm), { coveredSince: billing.log_coverage_start })
+    const hour = billing.health_1h_by_vm?.[vm.id]
+    vm.health_1h = Array.isArray(hour) ? hour : null
     if (lifetime) applyLifetimeUsage(vm, lifetime)
   }
   return attachBillingMeta(billing, accounts)

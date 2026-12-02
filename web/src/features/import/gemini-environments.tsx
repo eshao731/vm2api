@@ -135,6 +135,7 @@ export type GeminiEnvironmentUsage = {
   window_7d_tokens: number
   total_cost: number
   total_tokens: number
+  health_1h?: Array<[number, number]> | null
   health_24h: Array<[number, number]> | null
 }
 

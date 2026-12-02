@@ -247,14 +247,20 @@ describe('VM row interaction and health', () => {
   })
 
   it('shows request success rate and never infers health without requests', () => {
-    const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
-      i === 47 ? [99, 1] : [0, 0]
+    const buckets = Array.from({ length: 60 }, (_, i): [number, number] =>
+      i === 0 ? [99, 0] : i === 59 ? [0, 1] : [0, 0]
     )
-    const html = render({ health_24h: buckets })
+    const html = render({ health_1h: buckets, health_24h: [[0, 50]] })
+    expect(html).toContain('健康 · 1h')
+    expect(html).toContain('每格 1 分钟，共 60 格')
     expect(html).toContain('>99.0%</b>')
     expect(html).toContain('>99/100</span>')
-    expect(render({ health_24h: null })).toContain('24h 无请求')
-    expect(render({ health_24h: null })).not.toContain('主机内存紧张')
+    expect(render({ health_1h: null, health_24h: [[1, 0]] })).toContain(
+      '1h 无请求'
+    )
+    expect(render({ health_1h: null, health_24h: [[1, 0]] })).not.toContain(
+      '主机内存紧张'
+    )
   })
 })
 
@@ -316,7 +322,7 @@ describe('VM account column kernel label', () => {
     expect(rack).not.toContain('运行就绪')
     const hostOnly = renderSlots(<VmTable vms={[gemini]} />)
     expect(hostOnly).toContain('role="switch"')
-    expect(hostOnly).not.toContain('24h 无请求')
+    expect(hostOnly).not.toContain('1h 无请求')
     expect(hostOnly).toContain('模型 · 遥测')
     expect(hostOnly).not.toContain('不适用')
   })
@@ -596,14 +602,14 @@ describe('VM account column kernel label', () => {
 
 describe('VM list summary and toggles', () => {
   it('renders the fleet summary and both list toggles', () => {
-    const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
-      i === 47 ? [9, 1] : [0, 0]
+    const buckets = Array.from({ length: 60 }, (_, i): [number, number] =>
+      i === 59 ? [9, 1] : [0, 0]
     )
-    const html = render({ health_24h: buckets, seats_used: 1, seats_max: 4 })
+    const html = render({ health_1h: buckets, seats_used: 1, seats_max: 4 })
     expect(html).toContain('aria-label="全局汇总"')
     expect(html).toContain('>在池</div>')
     expect(html).toContain('>今日请求数</button>')
-    expect(html).toContain('>近 24h 请求</div>')
+    expect(html).toContain('>近 1h 请求</div>')
     expect(html).not.toContain('>24h 请求')
     expect(html).toContain('北京时间今日 0')
     expect(html).toContain('>7 天窗口花费</button>')
@@ -621,8 +627,8 @@ describe('VM list summary and toggles', () => {
 
 describe('Gemini VM page full UI alignment', () => {
   it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', () => {
-    const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
-      i === 47 ? [19, 1] : [0, 0]
+    const buckets = Array.from({ length: 60 }, (_, i): [number, number] =>
+      i === 59 ? [19, 1] : [0, 0]
     )
     const gemini = geminiSlot({
       id: 'gem-pro-1',
@@ -666,7 +672,8 @@ describe('Gemini VM page full UI alignment', () => {
         window_7d_tokens: 450000,
         total_cost: 28.9,
         total_tokens: 900000,
-        health_24h: buckets,
+        health_1h: buckets,
+        health_24h: null,
       },
       account: {
         state: 'ok',
@@ -876,6 +883,7 @@ describe('Gemini VM page full UI alignment', () => {
         window_7d_tokens: 55000,
         total_cost: 2.1,
         total_tokens: 55000,
+        health_1h: null,
         health_24h: null,
       },
       account: null,

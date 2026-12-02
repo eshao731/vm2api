@@ -925,6 +925,7 @@ function geminiUsageView(cost) {
     window_7d_tokens: Number(cost.window_7d_tokens || 0),
     total_cost: Number(cost.total_cost || 0),
     total_tokens: totalTokens,
+    health_1h: Array.isArray(cost.health_1h) ? cost.health_1h : null,
     health_24h: Array.isArray(cost.health_24h) ? cost.health_24h : null,
   }
 }
@@ -956,7 +957,7 @@ function indexGeminiBillingAccounts(requestLog) {
     const envId = vmId.slice('gemini:'.length)
     if (!envId) continue
     if (!byEnvId.has(envId) || row.account_id === envId) {
-      byEnvId.set(envId, row)
+      byEnvId.set(envId, { ...row, health_1h: billing.health_1h_by_vm?.[vmId] })
     }
   }
   return byEnvId

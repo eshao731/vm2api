@@ -305,7 +305,7 @@ const ACCOUNT_COL_MIN = ACCOUNT_TRACKS.reduce((n, [, min]) => n + min, 0)
 
 const MID_TRACKS = [
   ['minmax(170px,auto)', 170], // 调度 · 优先级
-  ['minmax(190px,auto)', 190], // 健康 · 24h
+  ['minmax(190px,auto)', 190], // 健康 · 1h
   ['minmax(104px,auto)', 104], // 5H
   ['minmax(104px,auto)', 104], // 7D
   ['minmax(104px,auto)', 104], // Fable
@@ -605,15 +605,15 @@ const SLOT_HEIGHT: Record<SlotState, string> = {
 }
 
 function HealthCell({ vm }: { vm: Vm }) {
-  if (vm.gemini && !vm.gemini.billing_ready && !vm.health_24h) {
+  if (vm.gemini && !vm.gemini.billing_ready && !vm.health_1h) {
     return <span className={TERT}>—</span>
   }
-  const h = healthSummary(vm.health_24h)
+  const h = healthSummary(vm.health_1h, 60)
   return (
     <>
       <span
         role='img'
-        aria-label='近 24 小时 48 格请求健康时间线'
+        aria-label='近 1 小时请求健康时间线，每格 1 分钟，共 60 格'
         className='inline-grid h-4 shrink-0 auto-cols-[2px] grid-flow-col items-end gap-0 min-[1800px]:gap-px'
       >
         {h.slots.map((s, i) => (
@@ -631,7 +631,7 @@ function HealthCell({ vm }: { vm: Vm }) {
               'font-mono font-bold tabular-nums',
               HEALTH_FG[h.tone]
             )}
-            title='近 24h 成功请求 ÷ 总请求'
+            title='近 1h 成功请求 ÷ 总请求'
           >
             {fmtHealthPct(h.pct)}
           </b>
@@ -646,7 +646,7 @@ function HealthCell({ vm }: { vm: Vm }) {
           </span>
         </>
       ) : (
-        <span className={TERT}>24h 无请求</span>
+        <span className={TERT}>1h 无请求</span>
       )}
     </>
   )
@@ -763,7 +763,7 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
   const week = vmWeekOutcome(vm, accounts)
   const win: RowData['win'] = {}
   for (const w of vmWindows(vm)) win[w.key] = w
-  const h = healthSummary(vm.health_24h)
+  const h = healthSummary(vm.health_1h, 60)
   return {
     vm,
     health: h.pct,
@@ -923,7 +923,7 @@ const COLS: Col[] = [
     cell: (r) => <SchedCell vm={r.vm} />,
   },
   {
-    label: '健康 · 24h',
+    label: '健康 · 1h',
     sort: 'health',
     cell: (r) => <HealthCell vm={r.vm} />,
   },
@@ -1491,13 +1491,13 @@ function SummaryBar({ a }: { a: Agg }) {
         }
       />
       <Kpi
-        k='24h 成功率'
+        k='1h 成功率'
         v={fmtHealthPct(pct)}
         x={`失败 ${fmtNum(a.req - a.ok)}`}
         tone={HEALTH_FG[healthTone(pct)]}
       />
       <Kpi
-        k='近 24h 请求'
+        k='近 1h 请求'
         v={fmtNum(a.req)}
         x={`北京时间今日 ${fmtNum(a.today)}`}
       />
@@ -2131,7 +2131,7 @@ export function VmTable({
                         </b>
                       </span>
                       <span>
-                        近 24h 请求{' '}
+                        近 1h 请求{' '}
                         <b className='font-mono text-foreground'>
                           {fmtNum(sec.agg.req)}
                         </b>
