@@ -88,8 +88,39 @@ function clearlyPlainAgentText(value) {
     return false
   // Reject common encodings and wrapped blobs. For ambiguous ASCII-only
   // values require at least one ordinary word, not mixed-case encoded chunks.
-  if (/^[A-Za-z0-9+/=_\s-]+$/.test(s) && (/[=+/_]|[\r\n]/.test(s) || !/\b[A-Z]?[a-z]{2,15}\b/.test(s))) return false
+  if (/^[A-Za-z0-9+/=_\s-]+$/.test(s) && (/[=+/_]|[\r\n]/.test(s) || !/\b[A-Z]?[a-z]{2,15}\b/.test(s))) {
+    // A prose instruction with a path can use only base64 characters too.
+    // Require separate words and a recognizable directory/file boundary;
+    // a single path, a wrapped token or a padded blob is not a task.
+    if (
+      /[+=\r\n\t]/.test(s) ||
+      !/^[A-Z]?[a-z]{2,20} /.test(s) ||
+      !/(?:^| )\/?[a-z][a-z0-9_-]{0,31}\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_-]+)*(?: |$)/.test(s)
+    )
+      return false
+  }
   return /(?=[^\x00-\x7f])\p{L}/u.test(s) || (s.includes(' ') && /\p{L}/u.test(s) && /\S\s+\S/u.test(s))
+}
+
+// Report only categories for the item named by the upstream, never its ID or content.
+export function rejectedAgentReplayShape(body, error) {
+  if (error?.code !== 'invalid_encrypted_content' || typeof error.message !== 'string') return null
+  const id = /\bitem (amsg_[A-Za-z0-9_-]{1,100}) could not be verified\b/i.exec(error.message)?.[1]
+  if (!id) return null
+  const item = Array.isArray(body?.input) ? body.input.find((i) => i?.id === id) : null
+  if (!item) return { item: 'not_in_input' }
+  if (item.type !== 'agent_message') return { item: 'other' }
+  const kinds = new Set()
+  for (const part of Array.isArray(item.content) ? item.content : []) {
+    if (part?.type === 'input_text') kinds.add('input_text')
+    else if (part?.type !== 'encrypted_content') kinds.add('other')
+    else if (Object.hasOwn(part, 'text')) kinds.add('conflicting_text')
+    else if (typeof part.encrypted_content !== 'string') kinds.add('missing_string')
+    else if (clearlyPlainAgentText(part.encrypted_content)) kinds.add('plaintext')
+    else if (/^gAAAA/.test(part.encrypted_content.trim())) kinds.add('fernet_prefix')
+    else kinds.add('unrecognized')
+  }
+  return { item: 'agent_message', parts: [...kinds] }
 }
 
 // Only emit known schema words and counts. Never log a caller's strings,

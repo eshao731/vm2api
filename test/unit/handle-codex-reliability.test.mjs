@@ -1192,6 +1192,8 @@ test('Codex forwards full foreign messages and mislabeled plaintext agent tasks 
     { type: 'encrypted_content', encrypted_content: 'Return OK' },
     opaque,
     { type: 'encrypted_content', encrypted_content: '请保留这条子任务。' },
+    { type: 'encrypted_content', encrypted_content: 'Read /tmp/SEAGLASS_fixture' },
+    { type: 'encrypted_content', encrypted_content: 'Inspect src/lib/replay' },
   ]
   const input = [
     { type: 'message', id, role: 'assistant', phase: 'commentary', status: 'completed', content },
@@ -1219,13 +1221,15 @@ test('Codex forwards full foreign messages and mislabeled plaintext agent tasks 
           { type: 'input_text', text: 'Return OK' },
           opaque,
           { type: 'input_text', text: '请保留这条子任务。' },
+          { type: 'input_text', text: 'Read /tmp/SEAGLASS_fixture' },
+          { type: 'input_text', text: 'Inspect src/lib/replay' },
         ],
       },
       ...input.slice(2),
     ],
   ])
   assert.deepEqual(input, source)
-  assert.deepEqual(fx.args.logBag.hop_meta.responses_replay_repair, { message_ids_omitted: 1, agent_parts_retyped: 2 })
+  assert.deepEqual(fx.args.logBag.hop_meta.responses_replay_repair, { message_ids_omitted: 1, agent_parts_retyped: 4 })
 })
 
 test('foreign ID repair respects references and skips incomplete messages; opaque agent parts stay opaque', async () => {
@@ -1256,6 +1260,9 @@ test('foreign ID repair respects references and skips incomplete messages; opaqu
           'enc_prefixed token',
           'YWJj ZA==',
           'bG9y ZW0g aXBz',
+          '/tmp/SEAGLASS_fixture',
+          'Read YWJjZA== /tmp/test',
+          'aGVs bG8vYQ',
           'opaque-token',
           '',
         ].map((encrypted_content) => ({ type: 'encrypted_content', encrypted_content })),
@@ -1272,6 +1279,26 @@ test('foreign ID repair respects references and skips incomplete messages; opaqu
 })
 
 test('rejected replay diagnostics identify the structure without exposing caller strings', async () => {
+  const { rejectedAgentReplayShape } = await import('../../src/lib/protocol/responses-replay.mjs')
+  const agentId = 'amsg_private'
+  const agentError = {
+    code: 'invalid_encrypted_content',
+    message: 'The encrypted content for item amsg_private could not be verified.',
+  }
+  const agent = {
+    type: 'agent_message',
+    id: agentId,
+    content: [
+      { type: 'encrypted_content', encrypted_content: 'gAAAAprivate' },
+      { type: 'encrypted_content', encrypted_content: 'secret_fixture_token' },
+    ],
+  }
+  assert.deepEqual(rejectedAgentReplayShape({ input: [agent] }, agentError), {
+    item: 'agent_message',
+    parts: ['fernet_prefix', 'unrecognized'],
+  })
+  assert.deepEqual(rejectedAgentReplayShape({ input: [] }, agentError), { item: 'not_in_input' })
+  assert.equal(rejectedAgentReplayShape({ input: [agent] }, { message: 'amsg_private' }), null)
   const { rejectedReplayIdShape } = await import('../../src/lib/protocol/responses-replay.mjs')
   const body = {
     input: [
