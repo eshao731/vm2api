@@ -131,6 +131,14 @@ pub struct ExcludedEntry {
     pub detail: String,
 }
 
+/// Last failed atomic reservation per pool/member; excludes request and identity data.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReservationFailure {
+    pub reason: CompactString,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<(u32, u32)>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DecisionExplain {
     pub request_id: RequestId,
@@ -148,6 +156,9 @@ pub struct DecisionExplain {
     pub order: Vec<OrderEntry>,
     #[serde(default)]
     pub excluded: Vec<ExcludedEntry>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reservation_failures:
+        std::collections::BTreeMap<PoolId, std::collections::BTreeMap<NodeKey, ReservationFailure>>,
     pub decide_us: u64,
 }
 
@@ -180,6 +191,7 @@ impl DecisionExplain {
             prompt_policy: ResolvedPromptPolicy::default(),
             order: Vec::new(),
             excluded: Vec::new(),
+            reservation_failures: Default::default(),
             decide_us: 0,
         }
     }

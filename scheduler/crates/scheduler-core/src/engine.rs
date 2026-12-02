@@ -540,7 +540,7 @@ impl SchedulerEngine {
                     } else {
                         None
                     };
-                    let (members, _) = admission::filter_members_for(
+                    let (members, excluded) = admission::filter_members_for(
                         &snap,
                         start_pool,
                         &req,
@@ -549,48 +549,55 @@ impl SchedulerEngine {
                         continuing.as_ref(),
                     );
                     let mut hold = Some(g);
-                    if let Some(cand) = members.iter().find(|c| {
+                    let rejection = if let Some(cand) = members.iter().find(|c| {
                         c.node_key == home
                             && c.node_cfg.capacity.codex_account_binding.as_ref() == Some(&account)
                             && c.node_type == scheduler_proto::NodeType::CodexVm
                             && !c.is_probe_one
                     }) {
-                        if let Some(lease) = self.try_reserve_node(
+                        match self.try_reserve_node(
                             cand, start_pool, &req, &gate_key, false, true, &mut hold, false,
                         ) {
-                            let mut explain = DecisionExplain::new(
-                                &req.request_id,
-                                snap.config_version(),
-                                &req.origin_pool_id,
-                                &start_pool.id,
-                                &req.model,
-                                is_downgraded,
-                                req.machine_id.is_some(),
-                                req.session_id_source.clone(),
-                            );
-                            gate_wait_ms = t_gate.elapsed().as_millis() as u64;
-                            explain.session_gate.wait_ms = gate_wait_ms;
-                            explain.session_gate.same_account_sibling = true;
-                            explain.session_gate.codex_account_binding = Some(account);
-                            return Ok(self.finalize_acquire(
-                                lease,
-                                cand,
-                                &snap,
-                                start_pool,
-                                gate_wait_ms,
-                                explain,
-                                false,
-                                t_total,
-                                SchedulerEventKind::LeaseAcquired,
-                            ));
+                            Ok(lease) => {
+                                let mut explain = DecisionExplain::new(
+                                    &req.request_id,
+                                    snap.config_version(),
+                                    &req.origin_pool_id,
+                                    &start_pool.id,
+                                    &req.model,
+                                    is_downgraded,
+                                    req.machine_id.is_some(),
+                                    req.session_id_source.clone(),
+                                );
+                                gate_wait_ms = t_gate.elapsed().as_millis() as u64;
+                                explain.session_gate.wait_ms = gate_wait_ms;
+                                explain.session_gate.same_account_sibling = true;
+                                explain.session_gate.codex_account_binding = Some(account);
+                                return Ok(self.finalize_acquire(
+                                    lease,
+                                    cand,
+                                    &snap,
+                                    start_pool,
+                                    gate_wait_ms,
+                                    explain,
+                                    false,
+                                    t_total,
+                                    SchedulerEventKind::LeaseAcquired,
+                                ));
+                            }
+                            Err(block) => scheduler_proto::SiblingRejection::Reserve(block),
                         }
-                    }
+                    } else if let Some(entry) = excluded.iter().find(|e| e.node == home) {
+                        scheduler_proto::SiblingRejection::Filter(entry.reason)
+                    } else {
+                        scheduler_proto::SiblingRejection::HomeMismatch
+                    };
                     let remaining = start_pool
                         .session_queue_timeout_ms
                         .saturating_sub(t_gate.elapsed().as_millis() as u64);
                     g = self
                         .session_gates
-                        .wait_exclusive(hold.unwrap(), remaining)
+                        .wait_exclusive(hold.unwrap(), remaining, rejection)
                         .await?;
                 }
                 gate_wait_ms = t_gate.elapsed().as_millis() as u64;
@@ -729,7 +736,7 @@ impl SchedulerEngine {
         let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
         let mut no_gate: Option<GateHoldGuard> = None;
 
-        if let Some(lease) = self.try_reserve_node(
+        if let Some(lease) = self.try_reserve_explained(
             &cand,
             start_pool,
             req,
@@ -738,6 +745,7 @@ impl SchedulerEngine {
             true,
             &mut no_gate,
             dry_run,
+            &mut explain,
         ) {
             explain.set_affinity(AffinityWhy::PinnedDiagnostic, &cand.node_key);
             Ok(self.finalize_acquire(
@@ -853,7 +861,7 @@ impl SchedulerEngine {
                         .as_ref()
                         .and_then(|p| admitted.iter().find(|c| c.node_key == *p))
                     {
-                        if let Some(lease) = self.try_reserve_node(
+                        if let Some(lease) = self.try_reserve_explained(
                             cand,
                             cur_pool,
                             req,
@@ -862,6 +870,7 @@ impl SchedulerEngine {
                             true,
                             &mut gate_guard,
                             dry_run,
+                            &mut explain,
                         ) {
                             explain
                                 .set_affinity(AffinityWhy::EphemeralFollowSession, &cand.node_key);
@@ -888,7 +897,7 @@ impl SchedulerEngine {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
-                            if let Some(lease) = self.try_reserve_node(
+                            if let Some(lease) = self.try_reserve_explained(
                                 cand,
                                 cur_pool,
                                 req,
@@ -897,6 +906,7 @@ impl SchedulerEngine {
                                 true,
                                 &mut gate_guard,
                                 dry_run,
+                                &mut explain,
                             ) {
                                 explain.set_affinity(AffinityWhy::SessionHit, &cand.node_key);
                                 if !dry_run {
@@ -946,6 +956,7 @@ impl SchedulerEngine {
                                                 true,
                                                 &mut gate_guard,
                                                 wait_ms,
+                                                &mut explain,
                                             )
                                             .await
                                         {
@@ -989,6 +1000,7 @@ impl SchedulerEngine {
                                                 true,
                                                 &mut gate_guard,
                                                 wait_ms,
+                                                &mut explain,
                                             )
                                             .await
                                         {
@@ -1042,7 +1054,7 @@ impl SchedulerEngine {
                             if let Some(cand) =
                                 admitted.iter().find(|c| c.node_key == p_stick.pinned_node)
                             {
-                                if let Some(lease) = self.try_reserve_node(
+                                if let Some(lease) = self.try_reserve_explained(
                                     cand,
                                     cur_pool,
                                     req,
@@ -1051,6 +1063,7 @@ impl SchedulerEngine {
                                     true,
                                     &mut gate_guard,
                                     dry_run,
+                                    &mut explain,
                                 ) {
                                     explain.set_affinity(
                                         AffinityWhy::SubagentFollowParent,
@@ -1086,7 +1099,7 @@ impl SchedulerEngine {
                             if let Some(home_cand) =
                                 admitted.iter().find(|c| c.node_key == m_stick.home_node)
                             {
-                                if let Some(lease) = self.try_reserve_node(
+                                if let Some(lease) = self.try_reserve_explained(
                                     home_cand,
                                     cur_pool,
                                     req,
@@ -1095,6 +1108,7 @@ impl SchedulerEngine {
                                     is_downgraded,
                                     &mut gate_guard,
                                     dry_run,
+                                    &mut explain,
                                 ) {
                                     explain.set_affinity(
                                         AffinityWhy::MachineHomeHit,
@@ -1149,7 +1163,7 @@ impl SchedulerEngine {
                 );
 
                 for cand in &ranked {
-                    if let Some(mut lease) = self.try_reserve_node(
+                    if let Some(mut lease) = self.try_reserve_explained(
                         cand,
                         cur_pool,
                         req,
@@ -1158,6 +1172,7 @@ impl SchedulerEngine {
                         preserve_machine_home,
                         &mut gate_guard,
                         dry_run,
+                        &mut explain,
                     ) {
                         if borrow_session_pin || (lease.stood_in && !req.session_affinity_first) {
                             self.mark_session_pin_borrowed(&mut lease, dry_run);
@@ -1218,7 +1233,7 @@ impl SchedulerEngine {
                             preserve_machine_home,
                             machine_home_node_key.as_ref(),
                             &mut gate_guard,
-                            &explain,
+                            &mut explain,
                         )
                         .await?
                     {
@@ -1288,6 +1303,41 @@ impl SchedulerEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_reserve_explained(
+        &self,
+        cand: &AdmittedCandidate<'_>,
+        pool: &PoolConfig,
+        req: &AcquireRequest,
+        session_key: &ScopedSessionKey,
+        stood_in: bool,
+        preserve_machine_home: bool,
+        gate_guard: &mut Option<GateHoldGuard>,
+        dry_run: bool,
+        explain: &mut DecisionExplain,
+    ) -> Option<ActiveLease> {
+        match self.try_reserve_node(
+            cand,
+            pool,
+            req,
+            session_key,
+            stood_in,
+            preserve_machine_home,
+            gate_guard,
+            dry_run,
+        ) {
+            Ok(lease) => Some(lease),
+            Err(block) => {
+                explain
+                    .reservation_failures
+                    .entry(pool.id.clone())
+                    .or_default()
+                    .insert(cand.node_key.clone(), block);
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_reserve_node(
         &self,
         cand: &AdmittedCandidate<'_>,
@@ -1298,7 +1348,13 @@ impl SchedulerEngine {
         preserve_machine_home: bool,
         gate_guard: &mut Option<GateHoldGuard>,
         dry_run: bool,
-    ) -> Option<ActiveLease> {
+    ) -> Result<ActiveLease, scheduler_proto::ReservationFailure> {
+        let reject = |reason: &'static str, usage| {
+            Err(scheduler_proto::ReservationFailure {
+                reason: reason.into(),
+                usage,
+            })
+        };
         let now = now_ms();
         let rt = self.ensure_node_state(&cand.node_key);
         let cap = &cand.node_cfg.capacity;
@@ -1322,11 +1378,20 @@ impl SchedulerEngine {
             if !is_admin_pin
                 && (st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok)
             {
-                return None;
+                return reject(
+                    if st.permanent_unschedulable {
+                        "permanent_unschedulable"
+                    } else if !st.schedulable {
+                        "not_schedulable"
+                    } else {
+                        "inactive_hours"
+                    },
+                    None,
+                );
             }
             if cand.is_probe_one {
                 if st.probe_in_flight {
-                    return None;
+                    return reject("probe_busy", None);
                 }
             } else if !(is_admin_pin && cand.node_type == scheduler_proto::NodeType::GeminiEnv)
                 && (st.node_cooldown_until_ms > now
@@ -1335,12 +1400,22 @@ impl SchedulerEngine {
                         .get(&req.model)
                         .is_some_and(|mc| mc.until_ms > now))
             {
-                return None;
+                return reject(
+                    if st.node_cooldown_until_ms > now {
+                        "node_cooldown"
+                    } else {
+                        "model_cooldown"
+                    },
+                    None,
+                );
             }
 
             // Concurrency limit
             if cap.max_concurrency == 0 || st.effective_in_flight() >= cap.max_concurrency {
-                return None;
+                return reject(
+                    "capacity_full",
+                    Some((st.effective_in_flight(), cap.max_concurrency)),
+                );
             }
 
             // Non-ephemeral session, primary-session, subagent, and RPM checks
@@ -1348,7 +1423,10 @@ impl SchedulerEngine {
                 if cap.max_sessions > 0 {
                     let already_active = st.active_sessions.contains_key(session_key);
                     if !already_active && (st.active_sessions.len() as u32) >= cap.max_sessions {
-                        return None;
+                        return reject(
+                            "session_limit",
+                            Some((st.active_sessions.len() as u32, cap.max_sessions)),
+                        );
                     }
                 }
 
@@ -1358,7 +1436,10 @@ impl SchedulerEngine {
                         if !already_active
                             && (st.active_primary_sessions.len() as u32) >= max_primary
                         {
-                            return None;
+                            return reject(
+                                "primary_session_limit",
+                                Some((st.active_primary_sessions.len() as u32, max_primary)),
+                            );
                         }
                     }
                 } else if let (Some(max_sub), Some(pk)) =
@@ -1366,14 +1447,14 @@ impl SchedulerEngine {
                 {
                     let cur_subs = st.active_subagents.get(pk).copied().unwrap_or(0);
                     if cur_subs >= max_sub {
-                        return None;
+                        return reject("subagent_limit_exceeded", Some((cur_subs, max_sub)));
                     }
                 }
 
                 if let Some(max_rpm) = cap.max_rpm {
                     st.prune_rpm(now);
                     if (st.rpm_ring.len() as u32) >= max_rpm {
-                        return None;
+                        return reject("rpm_exceeded", Some((st.rpm_ring.len() as u32, max_rpm)));
                     }
                 }
             }
@@ -1450,7 +1531,7 @@ impl SchedulerEngine {
             self.leases.insert(lease_id, lease.clone());
         }
 
-        Some(lease)
+        Ok(lease)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1464,6 +1545,7 @@ impl SchedulerEngine {
         preserve_machine_home: bool,
         gate_guard: &mut Option<GateHoldGuard>,
         wait_ms: u64,
+        explain: &mut DecisionExplain,
     ) -> Option<ActiveLease> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         loop {
@@ -1471,7 +1553,7 @@ impl SchedulerEngine {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(lease) = self.try_reserve_node(
+            if let Some(lease) = self.try_reserve_explained(
                 cand,
                 pool,
                 req,
@@ -1480,6 +1562,7 @@ impl SchedulerEngine {
                 preserve_machine_home,
                 gate_guard,
                 false,
+                explain,
             ) {
                 return Some(lease);
             }
@@ -1500,7 +1583,7 @@ impl SchedulerEngine {
         preserve_machine_home: bool,
         machine_home_key: Option<&NodeKey>,
         gate_guard: &mut Option<GateHoldGuard>,
-        explain: &DecisionExplain,
+        explain: &mut DecisionExplain,
     ) -> Result<Option<(ActiveLease, &'a AdmittedCandidate<'b>)>, ScheduleError> {
         let Some(_queue_guard) =
             PoolQueueGuard::try_enter(&self.pool_queues, &pool.id, pool.queue_max)
@@ -1523,7 +1606,7 @@ impl SchedulerEngine {
                 } else {
                     preserve_machine_home
                 };
-                if let Some(lease) = self.try_reserve_node(
+                if let Some(lease) = self.try_reserve_explained(
                     cand,
                     pool,
                     req,
@@ -1532,6 +1615,7 @@ impl SchedulerEngine {
                     preserve,
                     gate_guard,
                     false,
+                    explain,
                 ) {
                     return Ok(Some((lease, cand)));
                 }

@@ -776,9 +776,15 @@ async fn only_distinct_named_lanes_of_the_same_owner_share_and_cancelled_heads_u
         .await
         .unwrap();
     t.publish_home(&k, a.token(), &("codex_vm:home".into(), "account".into()));
-    for blocked in [lane("53", "a"), lane("other", "b"), None] {
+    for (blocked, reason) in [
+        (lane("53", "a"), "same_lane"),
+        (lane("other", "b"), "different_owner"),
+        (None, "strict_waiter"),
+    ] {
         let result = t.acquire_lane(&k, false, 8, 10, blocked).await;
-        assert!(matches!(result, Err(ScheduleError::SessionQueueTimeout)));
+        assert!(
+            matches!(result, Err(ScheduleError::SessionQueueTimeout(ref d)) if d.head_blocker == reason && d.waiters_ahead == Some(0))
+        );
     }
     let b = t
         .acquire_lane(&k, false, 8, 100, lane("53", "b"))
@@ -791,7 +797,9 @@ async fn only_distinct_named_lanes_of_the_same_owner_share_and_cancelled_heads_u
     assert!(!t.can_switch(&k, a.token()));
     assert!(!t.can_switch(&k, b.token()));
     let third = t.acquire_lane(&k, false, 8, 20, lane("53", "c")).await;
-    assert!(matches!(third, Err(ScheduleError::SessionQueueTimeout)));
+    assert!(
+        matches!(third, Err(ScheduleError::SessionQueueTimeout(ref d)) if d.head_blocker == "sibling_busy")
+    );
     drop(b);
     drop(a);
     assert_eq!(t.active_count(), 0);

@@ -43,6 +43,7 @@ pub async fn require_internal_token(
                     message: "missing or invalid x-kin-internal-token".to_owned(),
                     retry_after_sec: None,
                     explain: None,
+                    gate_timeout: None,
                     current_epoch: None,
                     oldest_seq: None,
                     latest_seq: None,

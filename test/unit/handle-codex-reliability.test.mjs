@@ -1535,3 +1535,60 @@ for (const rawBody of [false, true])
       await rt.shutdown({ drain: false, stopProcess: true })
     }
   })
+
+test('normal usage logs distinguish FIFO admission decisions and pool exclusions without exposing scheduler data', async (t) => {
+  const fx = fixture(t, { body: { store: false, prompt_cache_key: 'root' }, headers: { 'session-id': 'root' } })
+  fx.args.req.apiKeyKind = 'managed'
+  fx.args.req.apiKeyRecord = { id: '53' }
+  fx.args.routing = { codex: { execution_lane_key_ids: ['53'] } }
+  const store = new RequestLogStore({ dataDir: fx.args.projectRoot, mode: 'normal' })
+  t.after(() => store.close())
+  for (const [error, reason, blocked, summary] of [
+    [
+      new SchedulerApiError({
+        status: 429,
+        code: 'session_queue_timeout',
+        message: 'session FIFO queue wait timed out',
+        gateTimeout: { head_blocker: 'strict_holder', waiters_ahead: 2, queue_depth: 3, sibling_retry: false },
+      }),
+      'missing_thread',
+      'earlier_waiters',
+      'head=strict_holder; ahead=2; depth=3',
+    ],
+    [
+      new SchedulerApiError({
+        status: 503,
+        code: 'pool_exhausted',
+        message: 'no eligible available node in pool',
+        explain: {
+          excluded: [{ node: 'PRIVATE-NODE', reason: 'not_schedulable', detail: 'PRIVATE-PROMPT' }],
+          reservation_failures: {
+            'PRIVATE-POOL': { 'PRIVATE-SECOND-NODE': { reason: 'capacity_full', usage: [100, 100] } },
+          },
+          prompt_policy: { text: 'PRIVATE-PROMPT' },
+        },
+      }),
+      'multiple_constraints',
+      undefined,
+      'filter:not_schedulable x1; reserve:capacity_full(100/100) x1',
+    ],
+  ]) {
+    fx.args.schedulerRuntime.acquireNode = async () => {
+      throw error
+    }
+    fx.args.logBag = {}
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 429)
+    const ctx = store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'openai.responses', pathName: '/v1/responses' },
+    )
+    store.finish(ctx, { ...fx.args.logBag, status: fx.res.statusCode })
+    const row = store.listNormal({ limit: 10 }).find((r) => r.request_id === ctx.request_id)
+    assert.equal(row.error_details.reason, reason)
+    assert.equal(row.error_details.blocked_by, blocked)
+    assert.equal(row.error_details.root_cause, summary)
+    assert.doesNotMatch(JSON.stringify(row), /PRIVATE-/)
+    assert.doesNotMatch(JSON.stringify(fx.res.body), /PRIVATE-|strict_holder|missing_thread|capacity_full/)
+  }
+})

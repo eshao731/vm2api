@@ -10,7 +10,8 @@ import {
   repairCodexReplay,
 } from './responses-replay.mjs'
 import crypto from 'node:crypto'
-import { codexContinuation, codexExecutionLane } from './codex-execution-lane.mjs'
+import { codexContinuationReason, codexLaneDecision } from './codex-execution-lane.mjs'
+import { schedulerFailureDetails } from '../scheduler/failure-details.mjs'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
@@ -537,7 +538,7 @@ function sendCodexError(res, json, status, body, { panelDiagnostics = false, ret
   return json(res, numericStatus, body)
 }
 
-function respondCodexSchedulerError({ res, json, stats, logBag, err, panelDiagnostics = false }) {
+function respondCodexSchedulerError({ res, json, stats, logBag, err, panelDiagnostics = false, admissionReason }) {
   stats.errors++
   if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
     logBag.error_code = 'scheduler_unavailable'
@@ -567,6 +568,9 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err, panelDiagno
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
+  if (formatted.code === 'session_queue_timeout' || formatted.code === 'pool_exhausted') {
+    logBag.error_details = schedulerFailureDetails(formatted.code, err, admissionReason)
+  }
   logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
   return sendCodexError(res, json, formatted.status, formatted.body, {
     panelDiagnostics,
@@ -1056,14 +1060,24 @@ export async function handleCodexProtocol({
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
-  const continuation = laneScope && [rawLaneBody, inbound, body, converted.body].some((b) => codexContinuation(req, b))
-  const lane =
-    laneScope &&
-    !continuation &&
-    !effectiveIdentity?.parentSessionId &&
-    codexExecutionLane(req, rawLaneBody, effectiveIdentity?.sessionId, {
-      originalBody: codex.execution_lane_raw_body_key_ids.includes(req.apiKeyRecord.id),
-    })
+  let lane = null
+  let admissionReason = 'lane_not_enabled'
+  if (laneScope) {
+    let reason
+    for (const candidate of [rawLaneBody, inbound, body, converted.body]) {
+      reason = codexContinuationReason(req, candidate)
+      if (reason) break
+    }
+    if (reason) admissionReason = reason
+    else if (effectiveIdentity?.parentSessionId) admissionReason = 'parent_session'
+    else {
+      const decision = codexLaneDecision(req, rawLaneBody, effectiveIdentity?.sessionId, {
+        originalBody: codex.execution_lane_raw_body_key_ids.includes(req.apiKeyRecord.id),
+      })
+      lane = decision.lane
+      admissionReason = decision.reason
+    }
+  }
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1153,7 +1167,7 @@ export async function handleCodexProtocol({
         logBag.final_state = 'cancelled'
         return
       }
-      return respondCodexSchedulerError({ res, json, stats, logBag, err })
+      return respondCodexSchedulerError({ res, json, stats, logBag, err, admissionReason })
     }
 
     const sibling = acquired.explain?.session_gate?.same_account_sibling === true

@@ -4,7 +4,7 @@
 use compact_str::CompactString;
 use dashmap::DashMap;
 use dashmap::mapref::entry::{Entry, OccupiedEntry};
-use scheduler_proto::{NodeKey, ScheduleError, ScopedSessionKey};
+use scheduler_proto::{GateTimeout, NodeKey, ScheduleError, ScopedSessionKey};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -159,7 +159,7 @@ impl SessionGateTable {
                 }
             }
         };
-        self.wait(waiter, timeout_ms, delay).await
+        self.wait(waiter, timeout_ms, delay, None).await
     }
 
     fn make_waiter(
@@ -192,6 +192,7 @@ impl SessionGateTable {
         mut guard: SessionWaitGuard,
         timeout_ms: u64,
         delay: bool,
+        sibling_rejection: Option<scheduler_proto::SiblingRejection>,
     ) -> Result<GateHoldGuard, ScheduleError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let grant = tokio::select! {
@@ -218,7 +219,49 @@ impl SessionGateTable {
             ))
         } else {
             self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
-            Err(ScheduleError::SessionQueueTimeout)
+            // Snapshot under the same shard lock used by dispatch. A grant can race
+            // the timer; report that race explicitly rather than invent a blocker.
+            let mut d = GateTimeout {
+                head_blocker: "state_changed".into(),
+                queue_depth: 0,
+                waiters_ahead: None,
+                sibling_rejection,
+            };
+            if let Some(s) = self.gates.get(&guard.gate_key) {
+                d.queue_depth = s.waiters.len();
+                d.waiters_ahead = s
+                    .waiters
+                    .iter()
+                    .position(|w| w.waiter_id == guard.waiter_id);
+                if d.waiters_ahead.is_some() {
+                    if let Some(head) = s.waiters.front() {
+                        let reason = if s.sibling.is_some() {
+                            "sibling_busy"
+                        } else if s.holder.is_none() {
+                            "state_changed"
+                        } else if !head.ready {
+                            "cache_grace"
+                        } else {
+                            match (&s.lane, &head.lane) {
+                                (_, None) => "strict_waiter",
+                                (None, _) => "strict_holder",
+                                (Some(a), Some(b)) if a.owner != b.owner => "different_owner",
+                                (Some(a), Some(b)) if !a.compatible(b) => {
+                                    if a.id == b.id {
+                                        "same_lane"
+                                    } else {
+                                        "incompatible_lane"
+                                    }
+                                }
+                                _ if s.home.is_none() => "home_not_published",
+                                _ => "state_changed",
+                            }
+                        };
+                        d.head_blocker = reason.into();
+                    }
+                }
+            }
+            Err(ScheduleError::SessionQueueTimeout(d))
         }
     }
 
@@ -228,6 +271,7 @@ impl SessionGateTable {
         self: &Arc<Self>,
         mut g: GateHoldGuard,
         timeout_ms: u64,
+        rejection: scheduler_proto::SiblingRejection,
     ) -> Result<GateHoldGuard, ScheduleError> {
         let (waiter, guard) = self.make_waiter(&g.gate_key, None, false);
         if let Entry::Occupied(mut occ) = self.gates.entry(g.gate_key.clone()) {
@@ -237,7 +281,7 @@ impl SessionGateTable {
             g.armed = false;
             self.dispatch(occ);
         }
-        self.wait(guard, timeout_ms, false).await
+        self.wait(guard, timeout_ms, false, Some(rejection)).await
     }
 
     fn dispatch(&self, mut occ: OccupiedEntry<'_, ScopedSessionKey, SessionGateState>) {

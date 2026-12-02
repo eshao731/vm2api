@@ -3936,3 +3936,82 @@ async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
     assert_eq!(nr2.sticky_generation, 1);
     release_ok(&eng, &nr2.lease_id);
 }
+
+#[tokio::test]
+async fn pool_exhaustion_distinguishes_filter_from_a_non_concurrency_reservation_limit() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut primary = node_cfg(
+        "claude_vm:a",
+        NodeType::ClaudeVm,
+        "a",
+        Provider::Anthropic,
+        5,
+        100,
+        0,
+    );
+    primary.capacity.max_primary_sessions = Some(1);
+    let mut disabled = node_cfg(
+        "claude_vm:b",
+        NodeType::ClaudeVm,
+        "b",
+        Provider::Anthropic,
+        5,
+        100,
+        0,
+    );
+    disabled.enabled = false;
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: "p".into(),
+                members: vec![
+                    member_cfg("claude_vm:a", NodeType::ClaudeVm, "a", 1),
+                    member_cfg("claude_vm:b", NodeType::ClaudeVm, "b", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![primary, disabled],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    let first = eng
+        .acquire(base_req(
+            "first",
+            "p",
+            "m",
+            ModelFamily::Claude,
+            "one",
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut next = base_req("second", "p", "m", ModelFamily::Claude, "two", None);
+    next.no_queue = true;
+    let err = eng.acquire(next).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    let explain = err.to_envelope().error.explain.unwrap();
+    assert!(
+        explain
+            .excluded
+            .iter()
+            .any(|x| x.node == "claude_vm:b" && x.reason == ExcludeReason::NodeDisabled)
+    );
+    let failure = &explain.reservation_failures["p"]["claude_vm:a"];
+    assert_eq!(failure.reason, "primary_session_limit");
+    assert_eq!(failure.usage, Some((1, 1)));
+    assert!(
+        explain
+            .order
+            .iter()
+            .any(|x| x.node == "claude_vm:a" && x.in_flight == 1 && x.max_conc == 100)
+    );
+    release_ok(&eng, &first.lease_id);
+}

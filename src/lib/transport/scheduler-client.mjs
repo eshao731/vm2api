@@ -83,6 +83,7 @@ export class SchedulerApiError extends Error {
     message = 'scheduler request failed',
     retryAfterSec,
     explain,
+    gateTimeout,
     currentEpoch,
     oldestSeq,
     latestSeq,
@@ -97,6 +98,7 @@ export class SchedulerApiError extends Error {
       this.retryAfterSec = Number(retryAfterSec)
     }
     if (explain !== undefined) this.explain = explain
+    if (gateTimeout !== undefined) this.gateTimeout = gateTimeout
     if (currentEpoch !== undefined) this.currentEpoch = currentEpoch
     if (oldestSeq !== undefined) this.oldestSeq = oldestSeq
     if (latestSeq !== undefined) this.latestSeq = latestSeq
@@ -339,6 +341,7 @@ function parseApiError(status, text, headers, endpoint) {
     message: errObj?.message || text?.slice(0, 200) || `scheduler HTTP ${status}`,
     retryAfterSec,
     explain: errObj?.explain,
+    gateTimeout: errObj?.gate_timeout,
     currentEpoch: errObj?.current_epoch,
     oldestSeq: errObj?.oldest_seq,
     latestSeq: errObj?.latest_seq,

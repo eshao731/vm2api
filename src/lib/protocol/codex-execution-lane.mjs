@@ -30,18 +30,25 @@ function textInput(input) {
   )
 }
 
+// A fixed vocabulary only: never log caller IDs, headers or request content.
+export function codexContinuationReason(req, b) {
+  if (req?._responsesWsReplay || req?._responsesWsChainSessionId) return 'ws_continuation'
+  if (req?.headers?.['x-codex-turn-state'] || b?.client_metadata?.['x-codex-turn-state'] || b?.turn_state)
+    return 'turn_state'
+  if (b?.previous_response_id) return 'previous_response'
+  if (b?.conversation || b?.conversation_id) return 'conversation'
+  if (Array.isArray(b?.input)) {
+    for (const m of b.input) {
+      if (m?.type && m.type !== 'message')
+        return typeof m.type === 'string' && m.type.endsWith('_call_output') ? 'tool_result' : 'history_item'
+      if (m?.id) return 'history_item_id'
+    }
+  }
+  return null
+}
+
 export function codexContinuation(req, b) {
-  return Boolean(
-    req?._responsesWsReplay ||
-      req?._responsesWsChainSessionId ||
-      req?.headers?.['x-codex-turn-state'] ||
-      b?.client_metadata?.['x-codex-turn-state'] ||
-      b?.previous_response_id ||
-      b?.conversation ||
-      b?.conversation_id ||
-      b?.turn_state ||
-      (Array.isArray(b?.input) && b.input.some((m) => m?.id || (m?.type && m.type !== 'message'))),
-  )
+  return Boolean(codexContinuationReason(req, b))
 }
 
 const safeFields = new Set(
@@ -52,19 +59,23 @@ const safeFields = new Set(
   ).split(' '),
 )
 
-export function codexExecutionLane(req, b, root, { originalBody = false } = {}) {
-  if (
-    !object(b) ||
-    !id(root) ||
-    !Number.isSafeInteger(req?.receivedJsonBytes) ||
-    req.receivedJsonBytes < 1 ||
-    req.receivedJsonBytes > 4 * 1024 * 1024 ||
-    codexContinuation(req, b) ||
-    b.store !== false ||
-    Object.keys(b).some((k) => !safeFields.has(k)) ||
-    !textInput(b.input)
-  )
-    return null
+export function codexExecutionLane(req, b, root, options) {
+  return codexLaneDecision(req, b, root, options).lane
+}
+
+const strict = (reason) => ({ lane: null, reason })
+const admitted = (lane) => ({ lane, reason: lane === 'cache' ? 'cache_lane' : 'named_lane' })
+
+export function codexLaneDecision(req, b, root, { originalBody = false } = {}) {
+  if (!object(b)) return strict('invalid_body')
+  if (!id(root)) return strict('invalid_root')
+  if (!Number.isSafeInteger(req?.receivedJsonBytes) || req.receivedJsonBytes < 1) return strict('body_size_unknown')
+  if (req.receivedJsonBytes > 4 * 1024 * 1024) return strict('body_size_limit')
+  const continuation = codexContinuationReason(req, b)
+  if (continuation) return strict(continuation)
+  if (b.store !== false) return strict('store_not_false')
+  if (Object.keys(b).some((k) => !safeFields.has(k))) return strict('unrecognized_field')
+  if (!textInput(b.input)) return strict('non_independent_text')
   const h = req.headers || {}
   // Unrecognised root aliases may outrank the Codex session. Never split them.
   if (
@@ -76,27 +87,28 @@ export function codexExecutionLane(req, b, root, { originalBody = false } = {}) 
       'x-kin-parent-session',
     ].some((k) => h[k])
   )
-    return null
+    return strict('root_alias')
   const cm = b.client_metadata || {}
   if (!object(cm) || Object.keys(cm).some((k) => !['x-codex-turn-metadata', 'x-openai-subagent'].includes(k)))
-    return null
-  if (b.metadata && (!object(b.metadata) || Object.keys(b.metadata).length)) return null
+    return strict('client_metadata')
+  if (b.metadata && (!object(b.metadata) || Object.keys(b.metadata).length)) return strict('metadata')
   if (
     h['x-codex-turn-metadata'] &&
     cm['x-codex-turn-metadata'] &&
     h['x-codex-turn-metadata'] !== cm['x-codex-turn-metadata']
   )
-    return null
+    return strict('turn_metadata_conflict')
   const raw = h['x-codex-turn-metadata'] || cm['x-codex-turn-metadata']
   let m = {}
   if (raw !== undefined) {
-    if (typeof raw !== 'string' || raw.length > 8192) return null
+    if (typeof raw !== 'string' || raw.length > 8192) return strict('turn_metadata_format')
     try {
       m = JSON.parse(raw)
     } catch {
-      return null
+      return strict('turn_metadata_format')
     }
-    if (!object(m) || m.previous_response_id || m.turn_state || m['x-codex-turn-state']) return null
+    if (!object(m) || m.previous_response_id || m.turn_state || m['x-codex-turn-state'])
+      return strict('turn_metadata_state')
   }
   const consistent = (values) => {
     const nonempty = values.filter((v) => v !== undefined && v !== null)
@@ -112,24 +124,25 @@ export function codexExecutionLane(req, b, root, { originalBody = false } = {}) 
     (session && session !== root) ||
     !['', 'turn', 'prewarm', 'compaction', 'memory'].includes(kind)
   )
-    return null
+    return strict('identity_conflict')
   // A normal New API DTO drops top-level stream_id and unknown fields.
   // With that relay only distinguish explicitly identified threads: a missing
   // field cannot prove that two requests sharing a cache key are independent.
   if (!originalBody) {
-    if (!thread || (root !== session && root !== b.prompt_cache_key && root !== thread)) return null
-    return namedLane([thread === root ? '' : thread, '', '', ''])
+    if (!thread) return strict('missing_thread')
+    if (root !== session && root !== b.prompt_cache_key && root !== thread) return strict('root_mismatch')
+    return admitted(namedLane([thread === root ? '' : thread, '', '', '']))
   }
   if (session || thread || stream || kind || agent) {
-    if (!session && root !== thread && root !== b.prompt_cache_key) return null
+    if (!session && root !== thread && root !== b.prompt_cache_key) return strict('root_mismatch')
     const parts = [thread && thread !== root ? thread : '', stream, kind === 'memory' ? kind : '', thread ? '' : agent]
-    return namedLane(parts)
+    return admitted(namedLane(parts))
   }
   if (
     b.prompt_cache_key !== root ||
     CALLER_SESSION_HEADER_KEYS.some((k) => h[k]) ||
     CALLER_SESSION_BODY_KEYS.some((k) => k !== 'prompt_cache_key' && b[k])
   )
-    return null
-  return 'cache'
+    return strict('root_mismatch')
+  return admitted('cache')
 }
