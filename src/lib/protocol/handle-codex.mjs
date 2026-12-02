@@ -2,7 +2,12 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
-import { codexViewOfResponsesHistory, rejectedReplayIdShape, repairCodexReplay } from './responses-replay.mjs'
+import {
+  codexViewOfResponsesHistory,
+  rejectedAgentReplayShape,
+  rejectedReplayIdShape,
+  repairCodexReplay,
+} from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -1465,6 +1470,10 @@ export async function handleCodexProtocol({
       }
 
       let { result, policyRefusal } = await runAttempt()
+      if (protocol === 'openai.responses') {
+        const shape = rejectedAgentReplayShape(outboundBody, result?.body?.error ?? result?.body?.response?.error)
+        if (shape) console.warn('[codex] rejected agent replay shape', JSON.stringify(shape))
+      }
       if (protocol === 'openai.responses' && result?.status === 400) {
         const shape = rejectedReplayIdShape(outboundBody, result.body?.error)
         if (shape) console.warn('[codex] rejected replay ID shape', JSON.stringify(shape))
