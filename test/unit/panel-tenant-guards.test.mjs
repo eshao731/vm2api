@@ -84,6 +84,38 @@ function makeHandler(root, who, body, extra = {}) {
   return { call, response }
 }
 
+test('quality checks allow own-slot reads, manual runs and toggles, and reject foreign slots before execution', async (t) => {
+  const root = makeProject(t)
+  codexVm(root, 'vm-mine', 'u-1')
+  codexVm(root, 'vm-other', 'u-2')
+  const seen = []
+  const vmQualityChecks = {
+    getSlot: (id) => ({ id }),
+    view: () => ({ enabled: true, history: [] }),
+    setEnabled: (vm, enabled) => {
+      seen.push([vm.id, enabled])
+      return { enabled }
+    },
+    launch: (vm, source) => {
+      seen.push([vm.id, source])
+      return Promise.resolve()
+    },
+  }
+  const call = (method, id, body) =>
+    makeHandler(root, TENANT, body, { vmQualityChecks }).call(method, `/api/panel/vms/${id}/quality-check`)
+  for (const method of ['GET', 'POST', 'PUT'])
+    assert.equal((await call(method, 'vm-other', { enabled: false })).status, 404)
+  assert.deepEqual(seen, [])
+  assert.equal((await call('GET', 'vm-mine')).body.data.enabled, true)
+  assert.equal((await call('PUT', 'vm-mine', { enabled: false })).body.data.enabled, false)
+  assert.equal((await call('PUT', 'vm-mine', { enabled: 'false' })).status, 400)
+  assert.equal((await call('POST', 'vm-mine')).status, 202)
+  assert.deepEqual(seen, [
+    ['vm-mine', false],
+    ['vm-mine', 'manual'],
+  ])
+})
+
 test('tenant cannot import credentials into any slot', async (t) => {
   const root = makeProject(t)
   codexVm(root, 'vm-mine', 'u-1')

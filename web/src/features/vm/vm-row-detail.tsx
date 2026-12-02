@@ -13,8 +13,9 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { slotRawEmail } from '@/lib/vm-kind'
+import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
 import {
+  estimateTooltip,
   usageAccountForVm,
   vmCacheHitPct,
   vmCostLedger,
@@ -39,6 +40,7 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { VmQualityCheck } from './vm-quality-check'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -387,11 +389,13 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const today = vmTodayStats(vm, accounts)
   const week = vmWeekOutcome(vm, accounts)
   const hit = vmCacheHitPct(vm, accounts)
+  const estimate = vm.estimate_7d ?? acc.estimate_7d
   const rows: Array<{
     label: string
     req: number | null
     tokens: number
-    cost: number
+    cost: number | null
+    forecast?: boolean
     total?: boolean
     note?: string
   }> = [
@@ -412,6 +416,22 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       req: week.req || null,
       tokens: ledger[1].tokens,
       cost: ledger[1].cost,
+    },
+    {
+      label: '7天额度窗口预测',
+      req: null,
+      tokens: 0,
+      cost: estimate?.status === 'ok' ? estimate.total_usd : null,
+      forecast: true,
+      note: [
+        '按当前 7 天额度窗口已用金额和用量比例推算总额度',
+        estimate?.status === 'ok' && estimate.remaining_usd != null
+          ? `预计剩余 ${fmtUsd(estimate.remaining_usd, 2)}`
+          : null,
+        estimateTooltip(estimate),
+      ]
+        .filter(Boolean)
+        .join('\n'),
     },
     {
       label: ledger[2].label,
@@ -456,8 +476,12 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               <td className='py-1 text-right text-muted-foreground'>
                 {r.tokens ? fmtNum(r.tokens) : '—'}
               </td>
-              <td className='py-1 text-right'>
-                {r.cost ? fmtUsd(r.cost, 2) : '—'}
+              <td className='py-1 text-right' title={r.note}>
+                {r.forecast && r.cost != null
+                  ? `≈${fmtUsd(r.cost, 2)}`
+                  : r.cost
+                    ? fmtUsd(r.cost, 2)
+                    : '—'}
               </td>
             </tr>
           ))}
@@ -803,7 +827,10 @@ export function VmRowDetail({
         </Button>
       </div>
       <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
-        <HealthCard vm={vm} />
+        <div className='min-w-0 space-y-3'>
+          <HealthCard vm={vm} />
+          {isCodexVm(vm) && <VmQualityCheck id={vm.id} />}
+        </div>
         <WindowsCard vm={vm} now={now} />
         <CostCard vm={vm} accounts={accounts} />
       </div>

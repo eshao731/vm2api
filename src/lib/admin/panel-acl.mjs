@@ -158,6 +158,7 @@ function userVmPathAllowed(method, path) {
     if (rest === 'oauth/credential' || rest === 'package') return false
     return (
       rest === 'test-schedule' ||
+      rest === 'quality-check' ||
       rest === 'probe' ||
       rest === 'count-tokens' ||
       rest === 'test-chat' ||
@@ -178,6 +179,7 @@ function userVmPathAllowed(method, path) {
       rest === 'probe' ||
       rest === 'test-chat' ||
       rest === 'count-tokens' ||
+      rest === 'quality-check' ||
       rest === 'start' ||
       rest === 'stop' ||
       rest === 'recover' ||
@@ -187,7 +189,7 @@ function userVmPathAllowed(method, path) {
       rest === 'claude-reset/redeem'
     )
   }
-  if (method === 'PUT') return rest === 'test-schedule'
+  if (method === 'PUT') return rest === 'test-schedule' || rest === 'quality-check'
   if (method === 'DELETE') return rest === 'test-schedule'
   return false
 }

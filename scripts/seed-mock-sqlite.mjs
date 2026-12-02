@@ -356,6 +356,11 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run('tok-mock-01', 'anthropic', 'acct-mock-01', 'sess-daily-pending', 'vm-01', nowMs, nowMs + 600_000)
 
+    db.prepare('INSERT INTO vm_quality_checks (slot_key, enabled) VALUES (?, ?)').run(
+      JSON.stringify(['vm-01', nowIso, '']),
+      0,
+    )
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',

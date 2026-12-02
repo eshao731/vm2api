@@ -101,6 +101,7 @@ import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './li
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
+import { VmQualityChecks } from './lib/admin/vm-quality-check.mjs'
 import {
   preheatNextWindowEnd,
   preheatRenewEpisodeKey,
@@ -135,6 +136,7 @@ import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
 import {
   bindVmProxy,
+  summarizeVm,
   listVms,
   getVm,
   getActiveVmId,
@@ -915,6 +917,23 @@ healthMonitor = createHealthProbeMonitor({
       model,
       prompt: prompt || 'hello',
       timeoutMs: timeout_ms || 60_000,
+      extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+    }),
+})
+const vmQualityChecks = new VmQualityChecks({
+  db: getDb,
+  list: () => listVms(cfg.paths.project, routingConfig),
+  getSlot: (id) => {
+    const vm = getVm(cfg.paths.project, id)
+    return vm && isCodexVm(vm) ? summarizeVm(vm, cfg.paths.project, routingConfig) : null
+  },
+  runTest: (vmId, options) =>
+    runVmTestChat({
+      projectRoot: cfg.paths.project,
+      vmId,
+      ...options,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+      apiKey: cfg.api_key,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
 })
@@ -2101,6 +2120,7 @@ const handlePanel = createPanelHandler({
   panelUsers,
   requestLog,
   vmTestSchedule,
+  vmQualityChecks,
   backupService,
   stats,
   persistRoutingPatch,
@@ -3206,6 +3226,8 @@ server.listen(cfg.port, cfg.host, () => {
     } catch (e) {
       console.warn('[vm-test-schedule] start failed', e?.message || e)
     }
+    vmQualityChecks.start()
+    onLeaderStop(() => vmQualityChecks.stop())
     try {
       healthMonitor?.start?.({ immediate: true })
     } catch (e) {

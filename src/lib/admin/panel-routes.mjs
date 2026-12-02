@@ -2018,6 +2018,7 @@ export function createPanelHandler(ctx) {
   }
 
   const shouldSyncSchedulerOnMutation = (method, pathname) => {
+    if (/^\/api\/panel\/vms\/[^/]+\/quality-check$/.test(pathname)) return false
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
     if (isReadOnlyPanelPost(method, pathname)) return false
     return (
@@ -2038,6 +2039,7 @@ export function createPanelHandler(ctx) {
   }
 
   const invalidateCachesForPanelMutation = (method, pathname) => {
+    if (/^\/api\/panel\/vms\/[^/]+\/quality-check$/.test(pathname)) return
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return
     if (isReadOnlyPanelPost(method, pathname)) return
     // Pool & scheduler routes already invalidate with exact tables inside handleSchedulerPools.
@@ -5974,6 +5976,27 @@ export function createPanelHandler(ctx) {
         return await handleVmTestScheduleSync(req, res)
       }
 
+      // Fixed-slot quality probes and their independent auto-check toggle.
+      if (/^\/api\/panel\/vms\/[^/]+\/quality-check$/.test(p) && ['GET', 'PUT', 'POST'].includes(req.method)) {
+        const id = p.split('/')[4]
+        const checks = ctx.vmQualityChecks
+        if (!checks) return json(res, 503, { ok: false, error: { message: '检测服务不可用' } })
+        const vm = isValidVmId(id) && checks.getSlot(id)
+        if (!vm) return json(res, 404, { ok: false, error: { message: 'Codex 槽位不存在' } })
+        if (req.method === 'PUT') {
+          const body = await readBody(req, 2048).catch(() => null)
+          if (typeof body?.enabled !== 'boolean')
+            return json(res, 400, { ok: false, error: { message: '自动检测开关无效' } })
+          return json(res, 200, panel.ok(checks.setEnabled(vm, body.enabled)))
+        }
+        if (req.method === 'POST') {
+          const state = checks.view(vm)
+          if (state.unavailable) return json(res, 409, { ok: false, error: { message: state.unavailable } })
+          checks.launch(vm, 'manual')?.catch((err) => console.warn('[vm-quality-check]', err.message))
+          return json(res, 202, panel.ok(checks.view(vm)))
+        }
+        return json(res, 200, panel.ok(checks.view(vm)))
+      }
       // POST /api/panel/vms/:id/test-chat — test model connectivity through this VM
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/test-chat$/.test(p)) {
         const id = p.split('/')[4]

@@ -1383,6 +1383,7 @@ export async function runVmTestChat(opts = {}) {
     stop_reason: result?.stop_reason || result?.body?.stop_reason || null,
     usage,
     text: text ? text.slice(0, 4000) : null,
+    ...(opts.requireCodexTerminal ? { visible_text: result?.text || '' } : {}),
     body: result?.ok ? result.body : null,
     error: result?.ok ? null : errObj,
     duration_ms: duration,
