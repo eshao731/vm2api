@@ -3,6 +3,21 @@ import { describe, expect, it } from 'vitest'
 import { HealthAxis } from './vm-row-detail'
 
 describe('request health axis marks', () => {
+  it('labels the rolling hour in 15-minute steps', () => {
+    const html = renderToStaticMarkup(<HealthAxis range='1h' />)
+    const labels = Array.from(
+      html.matchAll(/>([^<>]+)<\/span>/g),
+      (match) => match[1]
+    )
+    expect(labels).toEqual([
+      '60 分钟前',
+      '45 分钟',
+      '30 分钟',
+      '15 分钟',
+      '现在',
+    ])
+  })
+
   it('places seven-day marks by elapsed fractions of the rolling window', () => {
     const html = renderToStaticMarkup(<HealthAxis range='7d' />)
     expect(html).toContain('left:0%')

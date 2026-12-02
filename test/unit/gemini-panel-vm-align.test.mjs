@@ -152,7 +152,15 @@ test('Gemini panel API enriches list with usage/health/inflight and serves healt
   const lastBucket = env.usage.health_24h[47]
   assert.deepEqual(lastBucket, [1, 1])
 
-  // 2. GET /api/panel/gemini/environments/:id/health returns 24h & 7d buckets + top_errors.
+  // 2. GET /api/panel/gemini/environments/:id/health returns the selected window and its top errors.
+  const health1h = await call('GET', '/api/panel/gemini/environments/gem-01/health?range=1h')
+  assert.equal(health1h.status, 200)
+  assert.equal(health1h.body.data.range, '1h')
+  assert.equal(health1h.body.data.slot_min, 1)
+  assert.equal(health1h.body.data.buckets.length, 60)
+  assert.deepEqual(health1h.body.data.buckets[59], [1, 1])
+  assert.equal(health1h.body.data.top_errors[0]?.code, 'gemini_inference_failed')
+
   const health24 = await call('GET', '/api/panel/gemini/environments/gem-01/health?range=24h')
   assert.equal(health24.status, 200)
   assert.equal(health24.body.data.range, '24h')

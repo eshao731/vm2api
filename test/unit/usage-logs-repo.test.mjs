@@ -9,6 +9,7 @@ import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { codexBodyToAnthropicMessage } from '../../src/lib/protocol/codex-convert.mjs'
 import { estimateWindow } from '../../src/lib/admin/window-estimate.mjs'
+import { vmRequestHealth } from '../../src/lib/admin/vm-request-health.mjs'
 
 let seq = 0
 
@@ -553,6 +554,30 @@ test('healthBuckets counts SLA success / errors per 30-minute slot and skips idl
       top.map((r) => [r.code, r.count]),
       [['api_error', 1]],
     )
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('one-hour VM health separates adjacent minutes and excludes older requests and errors', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-11-15T12:00:37.000Z')
+    const at = (secondsAgo) => new Date(now - secondsAgo * 1000).toISOString()
+    seed(repo, [
+      { vm_id: 'vm-a', status: 500, error_code: 'old', created_at: at(3601) },
+      { vm_id: 'vm-a', status: 200, created_at: at(3600) },
+      { vm_id: 'vm-a', status: 502, error_code: 'recent', created_at: at(61) },
+      { vm_id: 'vm-a', status: 200, created_at: at(60) },
+    ])
+    const health = vmRequestHealth(repo, 'vm-a', '1h', now)
+    assert.equal(health.start, at(3600))
+    assert.equal(health.buckets.length, 60)
+    assert.deepEqual(health.buckets[0], [1, 0])
+    assert.deepEqual(health.buckets[58], [0, 1])
+    assert.deepEqual(health.buckets[59], [1, 0])
+    assert.deepEqual(health.top_errors.map((e) => e.code), ['recent'])
   } finally {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })

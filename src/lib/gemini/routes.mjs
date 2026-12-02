@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs'
 import { formatHealthSse, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
 import { bindResponseLogPersistence, summarizeBody } from '../admin/request-log.mjs'
+import { vmRequestHealth } from '../admin/vm-request-health.mjs'
 import { filterModelsForPoolAccess, keyTierPolicyFromRecord, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { requestedPoolIdFromHeaders } from '../protocol/pool-prompt-policy.mjs'
@@ -3516,19 +3517,7 @@ export function createGeminiPanelHandler({
         if (runId !== undefined || req.method !== 'GET') return fail(404, 'not_found')
         if (!requestLog?.healthBuckets) return fail(503, 'request_log_unavailable', 'request log unavailable')
         const reqUrl = new URL(req.url || pathname, 'http://127.0.0.1')
-        const range = reqUrl.searchParams.get('range') === '7d' ? '7d' : '24h'
-        const shape = range === '7d' ? { slots: 84, slotMin: 120 } : { slots: 48, slotMin: 30 }
-        const vmId = `gemini:${id}`
-        const now = Date.now()
-        const start = new Date(now - shape.slots * shape.slotMin * 60_000).toISOString()
-        const buckets = requestLog.healthBuckets({ now, vmId, ...shape }).get(vmId) || null
-        return ok({
-          range,
-          slot_min: shape.slotMin,
-          start,
-          buckets,
-          top_errors: requestLog.topErrors?.({ vmId, since: start }) || [],
-        })
+        return ok(vmRequestHealth(requestLog, `gemini:${id}`, reqUrl.searchParams.get('range')))
       }
       if (action === 'stats') {
         if (runId !== undefined || req.method !== 'GET') return fail(404, 'not_found')

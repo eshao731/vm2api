@@ -353,7 +353,8 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   })
 }
 
-export type VmHealthRange = '24h' | '7d'
+export const VM_HEALTH_RANGES = ['1h', '24h', '7d'] as const
+export type VmHealthRange = (typeof VM_HEALTH_RANGES)[number]
 
 export type VmHealthPayload = {
   range: VmHealthRange

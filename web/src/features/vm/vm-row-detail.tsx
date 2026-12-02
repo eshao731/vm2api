@@ -28,7 +28,11 @@ import {
   formatGeminiPlatform,
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
-import { vmHealthQueryOptions, type VmHealthRange } from './queries'
+import {
+  VM_HEALTH_RANGES,
+  vmHealthQueryOptions,
+  type VmHealthRange,
+} from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -59,7 +63,22 @@ function fmtClock(ms: number | null): string {
   return ms ? (fmtResetClock(new Date(ms).toISOString()) ?? '—') : '—'
 }
 
+const HEALTH_RANGE_MINUTES: Record<VmHealthRange, number> = {
+  '1h': 60,
+  '24h': 24 * 60,
+  '7d': 7 * 24 * 60,
+}
+
 function healthAxisMarks(range: VmHealthRange) {
+  if (range === '1h') {
+    return [
+      { label: '60 分钟前', at: 0 },
+      { label: '45 分钟', at: 0.25 },
+      { label: '30 分钟', at: 0.5 },
+      { label: '15 分钟', at: 0.75 },
+      { label: '现在', at: 1 },
+    ]
+  }
   return range === '7d'
     ? [
         { label: '7 天前', at: 0 },
@@ -104,22 +123,22 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 function HealthCard({ vm }: { vm: Vm }) {
   const [range, setRange] = useState<VmHealthRange>('24h')
   const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
-  const slots = range === '7d' ? 84 : 48
-  const slotMin = q.data?.slot_min ?? (range === '7d' ? 120 : 30)
+  const slotMin = q.data?.slot_min ?? 0
+  const slots = slotMin ? HEALTH_RANGE_MINUTES[range] / slotMin : 0
   const s = healthSummary(q.data?.buckets ?? null, slots)
   const startMs = q.data ? Date.parse(q.data.start) : null
   return (
     <section className={CARD} aria-label='请求健康'>
-      <div className={CARD_HEAD}>
+      <div className={cn(CARD_HEAD, 'flex-wrap')}>
         <span>请求健康</span>
-        <span className='flex items-center gap-2'>
+        <span className='flex flex-wrap items-center gap-2'>
           <span className={CARD_NOTE}>按错误率着色 · 无请求不计</span>
           <span
             role='group'
             aria-label='健康时间范围'
-            className='inline-flex overflow-hidden rounded-md border'
+            className='inline-flex shrink-0 overflow-hidden rounded-md border'
           >
-            {(['24h', '7d'] as const).map((r) => (
+            {VM_HEALTH_RANGES.map((r) => (
               <button
                 key={r}
                 type='button'
@@ -132,7 +151,7 @@ function HealthCard({ vm }: { vm: Vm }) {
                     : 'text-muted-foreground hover:bg-muted'
                 )}
               >
-                {r === '24h' ? '24h' : '近 7 天'}
+                {r === '7d' ? '近 7 天' : r}
               </button>
             ))}
           </span>
