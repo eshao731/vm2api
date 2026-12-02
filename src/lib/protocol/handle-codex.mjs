@@ -4,10 +4,13 @@
  */
 import { slotCooldownSeconds, slotCooldownUntil } from '../pool/slot-cooldown.mjs'
 import {
+  cachedAgentRejection,
   codexViewOfResponsesHistory,
   rejectedAgentReplayShape,
   rejectedReplayIdShape,
+  rememberRejectedAgent,
   repairCodexReplay,
+  unwrapCodexReplayError,
 } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import { codexContinuationReason, codexLaneDecision } from './codex-execution-lane.mjs'
@@ -1378,9 +1381,7 @@ export async function handleCodexProtocol({
           { panelDiagnostics, retryAfterSec: 1 },
         )
       }
-      hops += 1
       logBag.vm_id = vm.id
-      logBag.attempt_count += 1
       const cachedAccountId =
         getActiveCodexRuntimeStore()?.get?.(vm.id)?.chatgpt_account_id || vm.codex?.chatgpt_account_id || ''
       logBag.usage_account_id = openaiUsageAccountId(cachedAccountId || searchCredentials(projectRoot, vm).accountId)
@@ -1427,6 +1428,35 @@ export async function handleCodexProtocol({
         delete outboundBody.thread_id
         delete outboundBody.session_id
       }
+      const replayScope = managedResponses &&
+        keyId &&
+        callerSession &&
+        !req._responsesWsReplay &&
+        !req._responsesWsChainSessionId &&
+        !outboundBody.conversation &&
+        !outboundBody.conversation_id && [
+          projectRoot,
+          keyId,
+          callerSession,
+          outboundSessionId,
+          vm.id,
+          logBag.usage_account_id,
+          credentialVersion,
+          outboundBody.model,
+          session.previous_response_id || null,
+        ]
+      const rejectedItem = cachedAgentRejection(replayScope, outboundBody)
+      if (rejectedItem) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        stats.errors++
+        logBag.error_code = rejectedItem.code
+        logBag.error_message = rejectedItem.message
+        logBag.final_state = 'failed'
+        logBag.hop_meta = { ...logBag.hop_meta, rejected_agent_replay_cached: true }
+        return json(res, 400, { error: rejectedItem })
+      }
+      hops += 1
+      logBag.attempt_count += 1
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1466,8 +1496,8 @@ export async function handleCodexProtocol({
           codex_vm_timing: { attempts: codexTimingAttempts },
         }
       }
-      const runHop = () =>
-        runCodexKernelHop({
+      const runHop = async () => {
+        const result = await runCodexKernelHop({
           hop,
           onAttempt: recordTimingAttempt,
           args: {
@@ -1545,6 +1575,9 @@ export async function handleCodexProtocol({
           },
         })
 
+        return protocol === 'openai.responses' ? unwrapCodexReplayError(result) : result
+      }
+
       const runAttempt = async () => {
         let result = await runHop()
         let policyRefusal = afterHop?.(result, { blockSessionOn400: false })
@@ -1578,7 +1611,19 @@ export async function handleCodexProtocol({
 
       let { result, policyRefusal } = await runAttempt()
       if (protocol === 'openai.responses') {
-        const shape = rejectedAgentReplayShape(outboundBody, result?.body?.error ?? result?.body?.response?.error)
+        const replayError = result?.body?.error ?? result?.body?.response?.error
+        if (
+          result?.status === 400 &&
+          !result.ok &&
+          !result.committed &&
+          !hopEmitted &&
+          !policyRefusal &&
+          !result.transportError &&
+          !gone.signal.aborted
+        ) {
+          rememberRejectedAgent(replayScope, outboundBody, replayError)
+        }
+        const shape = rejectedAgentReplayShape(outboundBody, replayError)
         if (shape) console.warn('[codex] rejected agent replay shape', JSON.stringify(shape))
       }
       if (protocol === 'openai.responses' && result?.status === 400) {

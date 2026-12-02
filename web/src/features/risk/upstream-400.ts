@@ -9,6 +9,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   auth_credential: '上游凭据或鉴权失效',
   billing_credit: '上游账号余额或额度不足',
   model_unavailable: '上游模型不可用或无权限',
+  agent_history_invalid: '历史 agent 消息的加密内容无法验证',
 
   // Blocked for 10m (prevent repeat upstream 400 loops)
   policy_refusal: '上游内容/使用政策拒答',

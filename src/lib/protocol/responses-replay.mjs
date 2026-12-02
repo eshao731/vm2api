@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
+
 // Opt-in until there is a real cross-provider replay fixture. Never infer the
 // provider from an ordinary rs_* ID; legacy IDs from both providers overlap.
 const enabled = () => process.env.KIN_GEMINI_MARKED_REASONING_REPLAY === '1'
@@ -84,7 +87,7 @@ function countMessageIdUses(body, uses) {
 function clearlyPlainAgentText(value) {
   if (typeof value !== 'string' || /[^\S\r\n\t ]/u.test(value) || /[\p{Cs}\p{Cf}]/u.test(value)) return false
   const s = value.trim()
-  if (!s || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(value) || /^(?:gAAAA|eyJ|enc_|-----BEGIN)/.test(s))
+  if (!s || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(value) || /^"?(?:gAAAA|eyJ|enc_|-----BEGIN)/.test(s))
     return false
   // Reject common encodings and wrapped blobs. For ambiguous ASCII-only
   // values require at least one ordinary word, not mixed-case encoded chunks.
@@ -102,10 +105,85 @@ function clearlyPlainAgentText(value) {
   return /(?=[^\x00-\x7f])\p{L}/u.test(s) || (s.includes(' ') && /\p{L}/u.test(s) && /\S\s+\S/u.test(s))
 }
 
+// An extra JSON string wrapper or line wrapping can damage a replay on the wire.
+// Only recover the original token spelling. The upstream still authenticates its bytes.
+function unwrapAgentCiphertext(value) {
+  if (typeof value !== 'string' || (!value.includes('"') && !/\s/.test(value))) return null
+  let token = value.trim()
+  if (!token.startsWith('gAAAA') && !token.startsWith('"gAAAA')) return null
+  if (token.startsWith('"')) {
+    try {
+      token = JSON.parse(token)
+    } catch {
+      return null
+    }
+  }
+  token = token.replace(/[ \t\r\n]/g, '')
+  if (token === value || token.length < 98 || !/^gAAAA[A-Za-z0-9_-]+={0,2}$/.test(token)) return null
+  const length = Buffer.byteLength(token, 'base64url')
+  return length >= 73 && (length - 57) % 16 === 0 ? token : null
+}
+
+// The HTTP kernel can wrap a Responses error in the message of an upstream_status error.
+// Recover the structured replay rejection so clients and the session guard see its actual code.
+export function unwrapCodexReplayError(result) {
+  if (result?.status !== 400) return result
+  const outer = result?.body?.error
+  const nested = result.body?.response?.error
+  if (!outer && nested?.code === 'invalid_encrypted_content' && typeof nested.message === 'string') {
+    return { ...result, body: { ...result.body, error: nested } }
+  }
+  const prefix = 'upstream status 400: '
+  if (outer?.code !== 'upstream_status' || typeof outer.message !== 'string' || !outer.message.startsWith(prefix))
+    return result
+  try {
+    const error = JSON.parse(outer.message.slice(prefix.length))?.error
+    if (error?.code === 'invalid_encrypted_content' && typeof error.message === 'string') {
+      return { ...result, body: { ...result.body, error } }
+    }
+  } catch {
+    // Truncated or non-JSON kernel messages retain the original error.
+  }
+  return result
+}
+
+function rejectedAgentId(error) {
+  if (error?.code !== 'invalid_encrypted_content' || typeof error.message !== 'string') return null
+  return /\bitem (amsg_[A-Za-z0-9_-]{1,100}) could not be verified\b/i.exec(error.message)?.[1] || null
+}
+
+// Keep only hashes, never caller content or raw upstream errors. A rotated credential,
+// changed payload or separate session must have an independent chance upstream.
+const rejectedAgents = new BoundedLruCache(2048)
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+export function rememberRejectedAgent(scope, body, error) {
+  const id = rejectedAgentId(error)
+  if (!scope || !id || !Array.isArray(body?.input)) return
+  const items = body.input.filter((item) => item?.id === id)
+  if (items.length !== 1 || items[0].type !== 'agent_message') return
+  rejectedAgents.set(digest([scope, id]), digest(items[0]), 10 * 60_000)
+}
+
+export function cachedAgentRejection(scope, body) {
+  if (!scope || !rejectedAgents.size() || !Array.isArray(body?.input)) return null
+  for (const item of body.input) {
+    if (item?.type !== 'agent_message' || typeof item.id !== 'string' || !/^amsg_[\w-]{1,100}$/.test(item.id)) continue
+    const entry = rejectedAgents.get(digest([scope, item.id]))
+    if (entry.hit && entry.value === digest(item))
+      return {
+        type: 'invalid_request_error',
+        code: 'invalid_encrypted_content',
+        message: `The encrypted content for item ${item.id} could not be verified. Resend this item with valid content; the session remains available.`,
+        param: null,
+      }
+  }
+  return null
+}
+
 // Report only categories for the item named by the upstream, never its ID or content.
 export function rejectedAgentReplayShape(body, error) {
-  if (error?.code !== 'invalid_encrypted_content' || typeof error.message !== 'string') return null
-  const id = /\bitem (amsg_[A-Za-z0-9_-]{1,100}) could not be verified\b/i.exec(error.message)?.[1]
+  const id = rejectedAgentId(error)
   if (!id) return null
   const item = Array.isArray(body?.input) ? body.input.find((i) => i?.id === id) : null
   if (!item) return { item: 'not_in_input' }
@@ -209,6 +287,7 @@ export function repairCodexReplay(body) {
   let input
   let messageIds = 0
   let agentParts = 0
+  let agentTokens = 0
   for (const [i, item] of body.input.entries()) {
     let next = item
     if (uses.get(item?.id) === 1) {
@@ -218,12 +297,15 @@ export function repairCodexReplay(body) {
     } else if (item?.type === 'agent_message' && Array.isArray(item.content)) {
       let content
       for (const [j, part] of item.content.entries()) {
-        if (
-          part?.type !== 'encrypted_content' ||
-          Object.hasOwn(part, 'text') ||
-          !clearlyPlainAgentText(part.encrypted_content)
-        )
+        if (part?.type !== 'encrypted_content' || Object.hasOwn(part, 'text')) continue
+        const token = unwrapAgentCiphertext(part.encrypted_content)
+        if (token) {
+          content ??= item.content.slice()
+          content[j] = { ...part, encrypted_content: token }
+          agentTokens++
           continue
+        }
+        if (!clearlyPlainAgentText(part.encrypted_content)) continue
         const { encrypted_content, ...rest } = part
         content ??= item.content.slice()
         content[j] = { ...rest, type: 'input_text', text: encrypted_content }
@@ -237,6 +319,13 @@ export function repairCodexReplay(body) {
     }
   }
   return input
-    ? { body: { ...body, input }, counts: { message_ids_omitted: messageIds, agent_parts_retyped: agentParts } }
+    ? {
+        body: { ...body, input },
+        counts: {
+          message_ids_omitted: messageIds,
+          agent_parts_retyped: agentParts,
+          ...(agentTokens && { agent_tokens_unwrapped: agentTokens }),
+        },
+      }
     : null
 }

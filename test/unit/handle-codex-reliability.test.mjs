@@ -15,6 +15,7 @@ import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtim
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { codexSingleAccountBinding } from '../../src/lib/vm/codex-slot.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { classifyUpstream400 } from '../../src/lib/core/refusal-guard.mjs'
 
 const rejectedToolSchema = {
   ok: false,
@@ -35,6 +36,111 @@ const toolParameters = {
   required: ['id'],
   $defs: { id: { type: 'string' } },
 }
+
+test('a kernel-wrapped agent replay rejection suppresses only the same failed item for that session and credential', async (t) => {
+  const error = {
+    type: 'invalid_request_error',
+    code: 'invalid_encrypted_content',
+    message: 'The encrypted content for item amsg_fixture could not be verified.',
+    param: null,
+  }
+  const item = {
+    type: 'agent_message',
+    id: 'amsg_fixture',
+    content: [{ type: 'encrypted_content', encrypted_content: 'gAAAAfixture' }],
+  }
+  let hops = 0
+  const fx = fixture(t, {
+    headers: { 'session-id': '4a736c90-fdeb-4339-b643-0226e0732047' },
+    body: { stream: false, input: [item] },
+    hop: async ({ body }) => {
+      hops++
+      if (!body.input.some((i) => i.content?.[0]?.encrypted_content === 'gAAAAfixture'))
+        return { ok: true, status: 200, body: response }
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: {
+            type: 'api_error',
+            code: 'upstream_status',
+            message: 'upstream status 400: ' + JSON.stringify({ error }),
+          },
+        },
+      }
+    },
+  })
+  let verdict
+  fx.args.req.apiKeyKind = 'managed'
+  fx.args.req.apiKeyRecord = { id: 'key-a' }
+  fx.args.recordFinal400 = (result) => {
+    verdict = classifyUpstream400(result)
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 400)
+  assert.deepEqual(fx.res.body.error, error)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+  assert.equal(verdict.category, 'agent_history_invalid')
+  assert.equal(verdict.blockSession, false)
+  async function again(input) {
+    fx.args.ctx = { body: { ...fx.args.ctx.body, input } }
+    fx.args.inbound = fx.args.ctx.body
+    fx.args.logBag = {}
+    await handleCodexProtocol(fx.args)
+    return [fx.res.statusCode, fx.args.logBag.attempt_count, hops]
+  }
+  const user = { role: 'user', content: 'continue' }
+  assert.deepEqual(await again([item, user]), [400, 0, 1])
+  assert.equal(fx.res.body.error.code, 'invalid_encrypted_content')
+  assert.deepEqual(await again([user]), [200, 1, 2])
+  assert.deepEqual(
+    await again([{ ...item, content: [{ type: 'input_text', text: 'restored task' }] }, user]),
+    [200, 1, 3],
+  )
+  fx.args.req.apiKeyRecord = { id: 'key-b' }
+  assert.deepEqual(await again([item]), [400, 1, 4])
+})
+
+test('agent ciphertext with an extra transport wrapper reaches upstream intact in one attempt', async (t) => {
+  const token = Buffer.concat([Buffer.from([0x80]), Buffer.alloc(72)]).toString('base64url')
+  const sealed = (encrypted_content) => ({ type: 'encrypted_content', encrypted_content })
+  const item = {
+    type: 'agent_message',
+    id: 'amsg_wrapped',
+    content: [
+      sealed(JSON.stringify(token)),
+      sealed(token.slice(0, 48) + '\r\n' + token.slice(48)),
+      sealed(token),
+      sealed('gAAAA-malformed opaque'),
+    ],
+  }
+  const original = structuredClone(item)
+  const fx = fixture(t, {
+    body: { input: [item] },
+    hop: async ({ body }) => {
+      assert.deepEqual(body.input, [
+        { ...item, content: [sealed(token), sealed(token), sealed(token), item.content[3]] },
+      ])
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+  assert.equal(fx.args.logBag.hop_meta.responses_replay_repair.agent_tokens_unwrapped, 2)
+  assert.deepEqual(item, original)
+})
+
+test('other and malformed kernel rejection envelopes are returned unchanged', async () => {
+  const { unwrapCodexReplayError } = await import('../../src/lib/protocol/responses-replay.mjs')
+  for (const message of [
+    'upstream status 400: {"error":',
+    'upstream status 400: {"error":{"code":"invalid_json_schema","message":"bad schema"}}',
+  ]) {
+    const result = { status: 400, body: { error: { code: 'upstream_status', message } } }
+    assert.equal(unwrapCodexReplayError(result), result)
+  }
+})
 
 test('Codex schema recovery retries the same session once with the full tool set', async (t) => {
   const tools = [

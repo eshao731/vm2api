@@ -50,6 +50,12 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   auth_credential: Object.freeze({ label: '上游凭据或鉴权失效', blockSession: false, group: 'skip' }),
   billing_credit: Object.freeze({ label: '上游账号余额或额度不足', blockSession: false, group: 'skip' }),
   model_unavailable: Object.freeze({ label: '上游模型不可用或无权限', blockSession: false, group: 'skip' }),
+  // A corrupt replay item can coexist with valid turns under the same root session.
+  agent_history_invalid: Object.freeze({
+    label: '历史 agent 消息的加密内容无法验证',
+    blockSession: false,
+    group: 'skip',
+  }),
 
   // --- Blocked for 10m (prevent repeat upstream 400 loops) ---
   policy_refusal: Object.freeze({ label: '上游内容/使用政策拒答', blockSession: true, group: 'session_block' }),
@@ -1112,6 +1118,9 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
   // 2. Session-poisoned / deterministic loop 400 categories (block session for 10m).
   if (upstreamRiskReason(result, phrases)) {
     return makeUpstream400Verdict('policy_refusal', status)
+  }
+  if (codes.includes('invalid_encrypted_content') && /\bitem amsg_[\w-]+ could not be verified\b/i.test(text)) {
+    return makeUpstream400Verdict('agent_history_invalid', status)
   }
   const contentCategory = classifyUpstream400ContentCategory(codes, text)
   return makeUpstream400Verdict(contentCategory || 'unknown', status)
