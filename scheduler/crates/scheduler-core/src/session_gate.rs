@@ -239,7 +239,8 @@ impl SessionGateTable {
                             "sibling_busy"
                         } else if s.holder.is_none() {
                             "state_changed"
-                        } else if !head.ready {
+                        } else if !head.ready && head.lane.as_ref().is_some_and(|l| l.id == "cache")
+                        {
                             "cache_grace"
                         } else {
                             match (&s.lane, &head.lane) {

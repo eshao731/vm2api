@@ -800,7 +800,24 @@ async fn only_distinct_named_lanes_of_the_same_owner_share_and_cancelled_heads_u
     assert!(
         matches!(third, Err(ScheduleError::SessionQueueTimeout(ref d)) if d.head_blocker == "sibling_busy")
     );
-    drop(b);
+    // A compatible lane fell back to strict waiting because its account was full.
+    let retry = t
+        .wait_exclusive(
+            b,
+            20,
+            SiblingRejection::Reserve(ReservationFailure {
+                reason: "capacity_full".into(),
+                usage: Some((100, 100)),
+            }),
+        )
+        .await;
+    let Err(ScheduleError::SessionQueueTimeout(d)) = retry else {
+        panic!("expected FIFO timeout")
+    };
+    assert_eq!(d.head_blocker, "strict_waiter");
+    assert!(
+        matches!(d.sibling_rejection, Some(SiblingRejection::Reserve(ref block)) if block.usage == Some((100,100)))
+    );
     drop(a);
     assert_eq!(t.active_count(), 0);
 }
