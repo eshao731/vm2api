@@ -41,11 +41,21 @@ function replayableMessageWithForeignId(item) {
   )
     return false
   const text = (s) => typeof s === 'string' && s.trim().length > 0
+  // A completed assistant turn can explicitly emit an empty output_text part.
+  // Keep that part verbatim; its presence is different from omitted history.
+  const explicitOutput = (p) =>
+    item.type === 'message' &&
+    item.role === 'assistant' &&
+    item.status === 'completed' &&
+    p?.type === 'output_text' &&
+    typeof p.text === 'string'
   return (
     text(item.content) ||
     (Array.isArray(item.content) &&
       item.content.length > 0 &&
-      item.content.every((p) => (p?.type === 'input_text' || p?.type === 'output_text') && text(p.text)))
+      item.content.every(
+        (p) => explicitOutput(p) || ((p?.type === 'input_text' || p?.type === 'output_text') && text(p.text)),
+      ))
   )
 }
 
@@ -149,6 +159,13 @@ export function rejectedReplayIdShape(body, error) {
       typeof item.content === 'string'
         ? Boolean(item.content.trim())
         : parts.some((p) => typeof p?.text === 'string' && p.text.trim().length > 0),
+    text_kinds: [
+      ...new Set(
+        parts.map((p) =>
+          typeof p?.text === 'string' ? (p.text.trim() ? 'nonempty' : 'blank') : p?.text == null ? 'absent' : 'other',
+        ),
+      ),
+    ],
     id_occurrences: countMessageIdUses(body, new Map([[id, 0]])).get(id),
   }
 }
