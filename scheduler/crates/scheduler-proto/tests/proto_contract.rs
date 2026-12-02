@@ -308,6 +308,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             exclude_nodes: vec![CompactString::const_new("claude_vm:vm1")],
             keep_pin_on_model_gate: false,
             model_gated_node_keys: vec![],
+            codex_execution_lane: None,
             skip_session_gate: false,
             session_affinity_first: true,
             continuing_node_keys: vec![],

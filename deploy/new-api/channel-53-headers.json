@@ -1,0 +1,8 @@
+{
+  "Session-Id": "{client_header:Session-Id}",
+  "Session_id": "{client_header:Session_id}",
+  "Thread-Id": "{client_header:Thread-Id}",
+  "X-Codex-Turn-Metadata": "{client_header:X-Codex-Turn-Metadata}",
+  "X-Codex-Turn-State": "{client_header:X-Codex-Turn-State}",
+  "X-OpenAI-Subagent": "{client_header:X-OpenAI-Subagent}"
+}

@@ -2,6 +2,7 @@
  * Codex slot metadata. Tokens stay in vms/<id>/codex-credentials.json.
  */
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { atomicWriteJson, readJsonCached } from './vm-file.mjs'
 import { isCodexVm } from '../protocol/codex-route.mjs'
@@ -33,6 +34,15 @@ export function readCodexAccounts(projectRoot, vmId) {
   } catch {
     return []
   }
+}
+
+// A VM may contain multiple kernel accounts. Only a proven single account
+// can supply a same-account sibling; token refresh does not change this binding.
+export function codexSingleAccountBinding(projectRoot, vmId) {
+  if (!projectRoot || !vmId) return null
+  const accounts = readCodexAccounts(projectRoot, vmId)
+  const id = accounts.length === 1 && accounts[0]?.chatgpt_account_id
+  return typeof id === 'string' && id.trim() ? createHash('sha256').update(id.trim()).digest('hex') : null
 }
 
 export function writeCodexAccounts(projectRoot, vmId, accounts) {

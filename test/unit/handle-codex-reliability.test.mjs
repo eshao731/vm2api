@@ -11,6 +11,9 @@ import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-cl
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, syncGptIdsIntoPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { codexSingleAccountBinding } from '../../src/lib/vm/codex-slot.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 const rejectedToolSchema = {
@@ -231,7 +234,7 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     async releaseLease() {},
   }
   const args = {
-    req: { headers, apiKeyKind: 'user' },
+    req: { headers, receivedJsonBytes: Buffer.byteLength(JSON.stringify(inbound)), apiKeyKind: 'user' },
     res,
     protocol,
     ctx: { body: inbound },
@@ -1321,3 +1324,184 @@ test('rejected replay diagnostics identify the structure without exposing caller
   assert.doesNotMatch(JSON.stringify(shape), /private|item_test/)
   assert.equal(rejectedReplayIdShape(body, { message: 'invalid_id_prefix' }), null)
 })
+
+test('Codex admission uses authenticated key, preserves root/cache and only changes transport for an actual sibling', async (t) => {
+  const runs = []
+  for (const [key, granted] of [
+    ['key53', false],
+    ['key53', true],
+    ['unlisted', false],
+  ]) {
+    let envelope
+    const fx = fixture(t, {
+      body: { prompt_cache_key: 'shared-root', store: false },
+      hop: async (args) => {
+        envelope = args.envelope
+        return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+      },
+    })
+    fx.args.req.apiKeyKind = 'managed'
+    fx.args.req.apiKeyRecord = { id: key, group_type: 'all' }
+    fx.args.routing = { codex: { execution_lane_key_ids: ['key53'], execution_lane_raw_body_key_ids: ['key53'] } }
+    const real = fx.args.schedulerRuntime.acquireNode.bind(fx.args.schedulerRuntime)
+    fx.args.schedulerRuntime.acquireNode = async (...args) => ({
+      ...(await real(...args)),
+      explain: {
+        session_gate: {
+          same_account_sibling: granted,
+          ...(granted ? { codex_account_binding: codexSingleAccountBinding(fx.args.projectRoot, 'gpt-a') } : {}),
+        },
+      },
+    })
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired[0].sessionId, 'shared-root')
+    assert.equal(fx.acquired[0].codexExecutionLane, key === 'key53' ? 'cache' : undefined)
+    assert.equal(envelope.options.upstream_transport, granted ? 'http' : 'prefer_websocket')
+    runs.push([envelope.headers['session-id'], envelope.body.prompt_cache_key])
+  }
+  assert.deepEqual(runs[0], runs[1])
+})
+
+test('a forwarded child Thread-Id never replaces the existing root cache or account identity', async (t) => {
+  let first
+  for (const [child, bodyOnly] of [
+    ['child-A', false],
+    ['child-B', true],
+  ]) {
+    let sent
+    const fx = fixture(t, {
+      headers: bodyOnly ? {} : { 'thread-id': child },
+      body: {
+        prompt_cache_key: 'stable-root',
+        store: false,
+        ...(bodyOnly && { thread_id: child, stream_id: 'secondary' }),
+      },
+      hop: async (a) => {
+        sent = a.envelope
+        return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+      },
+    })
+    fx.args.req.apiKeyKind = 'managed'
+    fx.args.req.apiKeyRecord = { id: 'key53', group_type: 'all' }
+    fx.args.routing = { codex: { execution_lane_key_ids: ['key53'], execution_lane_raw_body_key_ids: ['key53'] } }
+    fx.args.inboundIdentity = { sessionId: child, sessionSource: 'explicit' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    const [r] = fx.acquired
+    assert.equal(r.sessionId, 'stable-root')
+    assert.match(r.codexExecutionLane, /^named:/)
+    assert.equal(sent.headers['thread-id'], bodyOnly ? undefined : child)
+    assert.equal(sent.body.thread_id, undefined)
+    assert.equal(sent.body.stream_id, undefined)
+    assert.equal(sent.headers['x-kin-codex-context'], undefined)
+    if (first) {
+      assert.notEqual(first.lane, r.codexExecutionLane)
+      assert.equal(first.cache, sent.body.prompt_cache_key)
+    }
+    first = { lane: r.codexExecutionLane, cache: sent.body.prompt_cache_key }
+  }
+})
+
+test('an account change after reservation releases the sibling without any upstream hop', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    body: { prompt_cache_key: 'root', store: false },
+    hop: async () => {
+      hops++
+      throw new Error('unexpected hop')
+    },
+  })
+  fx.args.req.apiKeyKind = 'managed'
+  fx.args.req.apiKeyRecord = { id: '53', group_type: 'all' }
+  fx.args.routing = { codex: { execution_lane_key_ids: ['53'] } }
+  let released
+  const rt = fx.args.schedulerRuntime
+  const acquire = rt.acquireNode.bind(rt)
+  rt.acquireNode = async (...args) => ({
+    ...(await acquire(...args)),
+    explain: { session_gate: { same_account_sibling: true, codex_account_binding: 'previous-account' } },
+  })
+  rt.releaseLease = async (id, payload) => {
+    released = { id, ...payload }
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(hops, 0)
+  assert.equal(released.outcome, 'aborted')
+  assert.equal(fx.args.logBag.error_code, 'codex_account_binding_changed')
+})
+
+for (const rawBody of [false, true])
+  test(`real scheduler: ${rawBody ? 'verified original cache siblings' : 'channel 53 forwarded child threads'} can overlap before the first byte`, {
+    skip: !process.env.KIN_SCHEDULER_BIN && !fs.existsSync('bin/kin-scheduler') ? 'build kin-scheduler first' : false,
+  }, async (t) => {
+    const first = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    const seen = []
+    const make = (text) =>
+      fixture(t, {
+        headers: rawBody ? {} : { 'session-id': 'shared-cache', 'thread-id': 'thread-' + text },
+        body: { input: text, store: false, prompt_cache_key: 'shared-cache' },
+        hop: async ({ exec, envelope }) => {
+          seen.push([exec.vmId, envelope.body.prompt_cache_key, envelope.options.upstream_transport])
+          if (text === 'first') {
+            first.resolve()
+            await finish.promise
+          }
+          return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+        },
+      })
+    const a = make('first'),
+      b = make('second')
+    const root = a.args.projectRoot
+    const routing = {
+      codex: { execution_lane_key_ids: ['53'], execution_lane_raw_body_key_ids: rawBody ? ['53'] : [] },
+    }
+    const rt = createSchedulerRuntime({
+      cfg: { paths: { project: root, data: root } },
+      getVms: () => listVms(root),
+      getRoutingConfig: () => routing,
+      telemetryIntervalMs: 0,
+      clientOptions: {
+        binPath: process.env.KIN_SCHEDULER_BIN || path.resolve('bin/kin-scheduler'),
+        socketPath: path.join(root, 'run', 'scheduler.sock'),
+        tokenPath: path.join(root, 'run', 'scheduler.token'),
+        capFile: path.join(root, 'run', 'cap.json'),
+        manageProcess: true,
+      },
+    })
+    await rt.start({ waitMs: 5000, startLoops: false })
+    try {
+      await rt.pushTelemetryNow()
+      for (const f of [a, b]) {
+        Object.assign(f.args, { projectRoot: root, routing, schedulerRuntime: rt })
+        Object.assign(f.args.req, { apiKeyKind: 'managed', apiKeyRecord: { id: '53', group_type: 'all' } })
+      }
+      const run = handleCodexProtocol(a.args)
+      try {
+        await Promise.race([
+          first.promise,
+          run.then(() => {
+            throw new Error('primary did not reach kernel: ' + String(a.args.logBag.error_code))
+          }),
+        ])
+        const timer = setTimeout(() => finish.resolve(), 4500)
+        try {
+          await handleCodexProtocol(b.args)
+        } finally {
+          clearTimeout(timer)
+        }
+        assert.equal(b.res.statusCode, 200)
+        assert.equal(b.args.logBag.hop_meta.codex_execution.sibling, true)
+        assert.deepEqual(seen, [
+          [seen[0][0], seen[0][1], 'prefer_websocket'],
+          [seen[0][0], seen[0][1], 'http'],
+        ])
+      } finally {
+        finish.resolve()
+        await run
+      }
+    } finally {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    }
+  })

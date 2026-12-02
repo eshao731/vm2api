@@ -110,6 +110,7 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         exclude_nodes: vec![],
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
+        codex_execution_lane: None,
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
@@ -757,4 +758,41 @@ async fn batch_member_skips_session_gate_but_stays_sticky_and_counted() {
         });
     }
     assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn only_distinct_named_lanes_of_the_same_owner_share_and_cancelled_heads_unblock() {
+    use scheduler_core::session_gate::Lane;
+    let t = Arc::new(SessionGateTable::new());
+    let k = ScopedSessionKey::new("p", ModelFamily::Openai, "root");
+    let lane = |owner: &str, id: &str| {
+        Some(Lane {
+            owner: owner.into(),
+            id: id.into(),
+        })
+    };
+    let a = t
+        .acquire_lane(&k, false, 8, 1000, lane("53", "a"))
+        .await
+        .unwrap();
+    t.publish_home(&k, a.token(), &("codex_vm:home".into(), "account".into()));
+    for blocked in [lane("53", "a"), lane("other", "b"), None] {
+        let result = t.acquire_lane(&k, false, 8, 10, blocked).await;
+        assert!(matches!(result, Err(ScheduleError::SessionQueueTimeout)));
+    }
+    let b = t
+        .acquire_lane(&k, false, 8, 100, lane("53", "b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        b.sibling_home.as_ref().map(|h| h.0.as_str()),
+        Some("codex_vm:home")
+    );
+    assert!(!t.can_switch(&k, a.token()));
+    assert!(!t.can_switch(&k, b.token()));
+    let third = t.acquire_lane(&k, false, 8, 20, lane("53", "c")).await;
+    assert!(matches!(third, Err(ScheduleError::SessionQueueTimeout)));
+    drop(b);
+    drop(a);
+    assert_eq!(t.active_count(), 0);
 }

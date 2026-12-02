@@ -13,7 +13,7 @@ use crate::health::{self, FailureVerdict, PoisonWindow};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS, PoolQueueGuard};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use crate::now_ms;
-use crate::session_gate::{GateHoldGuard, SessionGateTable};
+use crate::session_gate::{GateHoldGuard, Lane, SessionGateTable};
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank::{self, SwrrRound, TierBucketKey};
 use arc_swap::ArcSwap;
@@ -506,15 +506,93 @@ impl SchedulerEngine {
         let gate_guard: Option<GateHoldGuard> =
             if !dry_run && !req.is_ephemeral_probe && !req.skip_session_gate {
                 let t_gate = Instant::now();
-                let g = self
+                let lane = req
+                    .codex_execution_lane
+                    .as_ref()
+                    .filter(|id| {
+                        req.model_family == scheduler_proto::ModelFamily::Openai
+                            && req.protocol == "openai.responses"
+                            && !req.api_key_scope.api_key_id.is_empty()
+                            && (*id == "cache"
+                                || id.strip_prefix("named:").is_some_and(|h| {
+                                    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                }))
+                    })
+                    .map(|id| Lane {
+                        owner: req.api_key_scope.api_key_id.clone(),
+                        id: id.clone(),
+                    });
+                let mut g = self
                     .session_gates
-                    .acquire(
+                    .acquire_lane(
                         &gate_key,
                         req.no_queue,
                         start_pool.session_queue_max,
                         start_pool.session_queue_timeout_ms,
+                        lane,
                     )
                     .await?;
+                if let Some((home, account)) = g.sibling_home.clone() {
+                    let now = now_ms();
+                    let continuing = if start_pool.session_sticky_enabled {
+                        affinity::get_live_session_stick(&self.session_sticks, &gate_key, now)
+                            .map(|s| s.pinned_node)
+                    } else {
+                        None
+                    };
+                    let (members, _) = admission::filter_members_for(
+                        &snap,
+                        start_pool,
+                        &req,
+                        &self.nodes,
+                        now,
+                        continuing.as_ref(),
+                    );
+                    let mut hold = Some(g);
+                    if let Some(cand) = members.iter().find(|c| {
+                        c.node_key == home
+                            && c.node_cfg.capacity.codex_account_binding.as_ref() == Some(&account)
+                            && c.node_type == scheduler_proto::NodeType::CodexVm
+                            && !c.is_probe_one
+                    }) {
+                        if let Some(lease) = self.try_reserve_node(
+                            cand, start_pool, &req, &gate_key, false, true, &mut hold, false,
+                        ) {
+                            let mut explain = DecisionExplain::new(
+                                &req.request_id,
+                                snap.config_version(),
+                                &req.origin_pool_id,
+                                &start_pool.id,
+                                &req.model,
+                                is_downgraded,
+                                req.machine_id.is_some(),
+                                req.session_id_source.clone(),
+                            );
+                            gate_wait_ms = t_gate.elapsed().as_millis() as u64;
+                            explain.session_gate.wait_ms = gate_wait_ms;
+                            explain.session_gate.same_account_sibling = true;
+                            explain.session_gate.codex_account_binding = Some(account);
+                            return Ok(self.finalize_acquire(
+                                lease,
+                                cand,
+                                &snap,
+                                start_pool,
+                                gate_wait_ms,
+                                explain,
+                                false,
+                                t_total,
+                                SchedulerEventKind::LeaseAcquired,
+                            ));
+                        }
+                    }
+                    let remaining = start_pool
+                        .session_queue_timeout_ms
+                        .saturating_sub(t_gate.elapsed().as_millis() as u64);
+                    g = self
+                        .session_gates
+                        .wait_exclusive(hold.unwrap(), remaining)
+                        .await?;
+                }
                 gate_wait_ms = t_gate.elapsed().as_millis() as u64;
                 Some(g)
             } else {
@@ -566,6 +644,11 @@ impl SchedulerEngine {
             return Err(ScheduleError::PoisonAbort { reason });
         }
 
+        if let Some(g) = &gate_guard {
+            if !self.session_gates.can_switch(g.gate_key(), g.token()) {
+                return Err(ScheduleError::SessionInFlight);
+            }
+        }
         // Always exclude the failed node on the next attempt.
         if !req.next_attempt.exclude_nodes.contains(&old_lease.node_key) {
             req.next_attempt
@@ -1671,6 +1754,33 @@ impl SchedulerEngine {
             }
         }
 
+        // Publish the reserved home before first byte: a slow upstream handshake
+        // is itself a common cause of FIFO timeouts. can_switch fences the home
+        // atomically against an overlapping sibling or pending handoff.
+        if !lease.stood_in
+            && lease.reset_generation == 0
+            && lease
+                .prior_node_key
+                .as_ref()
+                .is_none_or(|n| n == &lease.node_key)
+            && !lease.keep_session_pin
+            && lease.node_type == scheduler_proto::NodeType::CodexVm
+        {
+            if let (Some((key, token)), Some(binding)) = (
+                &lease.gate_hold,
+                &cand.node_cfg.capacity.codex_account_binding,
+            ) {
+                if key.pool_id == lease.resolved_pool_id
+                    && self.session_gates.publish_home(
+                        key,
+                        *token,
+                        &(lease.node_key.clone(), binding.clone()),
+                    )
+                {
+                    explain.session_gate.codex_account_binding = Some(binding.clone());
+                }
+            }
+        }
         let prompt_policy = snap.resolve_prompt_policy(pool, cand.node_cfg);
         explain.resolved_pool_id = pool.id.clone();
         explain.prompt_policy = prompt_policy.clone();
