@@ -55,6 +55,10 @@ function foreignMessageIdUses(body) {
   const uses = new Map()
   for (const item of body.input) if (replayableMessageWithForeignId(item)) uses.set(item.id, 0)
   if (uses.size === 0) return uses
+  return countMessageIdUses(body, uses)
+}
+
+function countMessageIdUses(body, uses) {
   const stack = [body]
   while (stack.length) {
     const obj = stack.pop()
@@ -76,6 +80,77 @@ function clearlyPlainAgentText(value) {
   // values require at least one ordinary word, not mixed-case encoded chunks.
   if (/^[A-Za-z0-9+/=_\s-]+$/.test(s) && (/[=+/_]|[\r\n]/.test(s) || !/\b[A-Z]?[a-z]{2,15}\b/.test(s))) return false
   return /(?=[^\x00-\x7f])\p{L}/u.test(s) || (s.includes(' ') && /\p{L}/u.test(s) && /\S\s+\S/u.test(s))
+}
+
+// Only emit known schema words and counts. Never log a caller's strings,
+// unknown field names, the rejected ID, text, tool arguments or ciphertext.
+export function rejectedReplayIdShape(body, error) {
+  const message = error?.message
+  if (typeof message !== 'string' || !message.includes('invalid_id_prefix')) return null
+  const match = /Invalid 'input\[(\d+)\]\.id': '(item_[A-Za-z0-9_-]+)'\. Expected an ID that begins with 'msg'/.exec(
+    message,
+  )
+  if (!match) return null
+  const index = Number(match[1])
+  const item = body?.input?.[index]
+  const id = match[2]
+  if (!item || typeof item !== 'object') return { index, item_at_index: false }
+  const safe = (value, allowed) => (value == null ? null : allowed.includes(value) ? value : 'other')
+  const fields = [
+    'item_id',
+    'call_id',
+    'output',
+    'name',
+    'arguments',
+    'author',
+    'recipient',
+    'end_turn',
+    'channel',
+    'metadata',
+    'internal_chat_message_metadata_passthrough',
+    'encrypted_content',
+    'summary',
+  ]
+  const keys = Object.keys(item)
+  const parts = Array.isArray(item.content) ? item.content : []
+  return {
+    index,
+    id_matches: item.id === id,
+    type: safe(item.type, [
+      'message',
+      'item_reference',
+      'agent_message',
+      'reasoning',
+      'function_call',
+      'function_call_output',
+      'compaction',
+    ]),
+    role: safe(item.role, [...messageRoles]),
+    status: safe(item.status, ['completed', 'in_progress', 'incomplete']),
+    known_fields: keys.filter((k) => messageFields.has(k) || fields.includes(k)),
+    other_field_count: keys.filter((k) => !messageFields.has(k) && !fields.includes(k)).length,
+    content: Array.isArray(item.content) ? 'array' : typeof item.content,
+    parts: [
+      ...new Set(
+        parts.map((p) =>
+          safe(p?.type, [
+            'input_text',
+            'output_text',
+            'text',
+            'refusal',
+            'input_image',
+            'input_file',
+            'encrypted_content',
+          ]),
+        ),
+      ),
+    ],
+    has_text:
+      typeof item.content === 'string'
+        ? Boolean(item.content.trim())
+        : parts.some((p) => typeof p?.text === 'string' && p.text.trim().length > 0),
+    id_occurrences: countMessageIdUses(body, new Map([[id, 0]])).get(id),
+  }
 }
 
 // Only the Codex-facing copy is repaired. Never drop an opaque agent task,

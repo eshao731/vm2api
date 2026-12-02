@@ -2,7 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
-import { codexViewOfResponsesHistory, repairCodexReplay } from './responses-replay.mjs'
+import { codexViewOfResponsesHistory, rejectedReplayIdShape, repairCodexReplay } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -1460,6 +1460,10 @@ export async function handleCodexProtocol({
       }
 
       let { result, policyRefusal } = await runAttempt()
+      if (protocol === 'openai.responses' && result?.status === 400) {
+        const shape = rejectedReplayIdShape(outboundBody, result.body?.error)
+        if (shape) console.warn('[codex] rejected replay ID shape', JSON.stringify(shape))
+      }
       // Self-heal an expired access token before any failover decision: rotate
       // the RT once and retry the same hop. The kernel re-reads the credential
       // file on every hop, so the retry picks up the fresh token — the same

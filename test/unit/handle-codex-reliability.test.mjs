@@ -1223,3 +1223,27 @@ test('foreign ID repair respects references and skips incomplete messages; opaqu
   assert.equal(Object.hasOwn(fixed.body.input.at(-1), 'id'), false)
   assert.equal(repairCodexReplay(fixed.body), null)
 })
+
+test('rejected replay diagnostics identify the structure without exposing caller strings', async () => {
+  const { rejectedReplayIdShape } = await import('../../src/lib/protocol/responses-replay.mjs')
+  const body = {
+    input: [
+      {
+        id: 'item_test',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'private text' }],
+        private_field: 'private value',
+      },
+      { type: 'item_reference', id: 'item_test' },
+    ],
+  }
+  const error = {
+    message: "[invalid_id_prefix] Invalid 'input[0].id': 'item_test'. Expected an ID that begins with 'msg'.",
+  }
+  const shape = rejectedReplayIdShape(body, error)
+  assert.equal(shape.id_occurrences, 2)
+  assert.equal(shape.other_field_count, 1)
+  assert.deepEqual(shape.parts, ['output_text'])
+  assert.doesNotMatch(JSON.stringify(shape), /private|item_test/)
+  assert.equal(rejectedReplayIdShape(body, { message: 'invalid_id_prefix' }), null)
+})
