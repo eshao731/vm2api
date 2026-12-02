@@ -29,6 +29,7 @@ import {
   syncReportFromError,
   syncReportSummary,
 } from '@/features/wrap/sync-report'
+import { refreshCodexQuotas } from './refresh-codex-quotas'
 
 type FleetAction = 'roll' | 'collect'
 
@@ -79,7 +80,7 @@ async function invalidateFleet(qc: QueryClient) {
   ])
 }
 
-export function FleetActions() {
+export function FleetActions({ pathname }: { pathname: string }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
@@ -88,8 +89,25 @@ export function FleetActions() {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
   const refresh = useMutation({
-    mutationFn: () => invalidateFleet(qc),
-    onSuccess: () => toast.success('已刷新'),
+    mutationFn: async () => {
+      try {
+        return await refreshCodexQuotas(qc, pathname, me.data?.role)
+      } finally {
+        await invalidateFleet(qc)
+      }
+    },
+    onSuccess: ({ updated, failed }) => {
+      if (failed.length) {
+        toast.warning(
+          `Codex 额度已刷新 ${updated}/${updated + failed.length}，未更新：${failed.slice(0, 3).join('、')}${failed.length > 3 ? ' 等' : ''}`
+        )
+      } else {
+        toast.success(
+          updated ? `已刷新 ${updated} 个 Codex 槽位的额度` : '已刷新'
+        )
+      }
+    },
+    onError: (error: Error) => toast.error(error.message),
   })
   const probe = useMutation({
     mutationFn: () =>
@@ -175,7 +193,7 @@ export function FleetActions() {
         variant='outline'
         size='sm'
         onClick={() => refresh.mutate()}
-        disabled={refresh.isPending}
+        disabled={refresh.isPending || probe.isPending || me.isPending}
         loading={refresh.isPending}
       >
         刷新
@@ -186,7 +204,7 @@ export function FleetActions() {
             variant='outline'
             size='sm'
             onClick={() => probe.mutate()}
-            disabled={probe.isPending}
+            disabled={probe.isPending || refresh.isPending}
             loading={probe.isPending}
           >
             额度探测

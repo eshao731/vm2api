@@ -1,12 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
-import { codexUnifiedForUsageProbe, buildCodexUsageView, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
+import {
+  codexUnifiedForUsageProbe,
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+} from '../../src/lib/protocol/codex-usage.mjs'
 
 const live = {
   id: 'vm-13',
@@ -136,6 +142,7 @@ test('monitor reconciles Extra and does not call probeAccount', async () => {
   const probed = []
   const reconciled = []
   const monitor = createUsageProbeMonitor({
+    now: () => Date.parse('2026-12-01T12:00:00.000Z'),
     config: { interval_sec: 60, stale_sec: 300, run_on_start: false },
     listTargets: () => [live, { ...live, id: 'vm-05' }],
     accountForVm: (vm) => ({ account_id: vm.id, unified: liveExtra }),
@@ -159,6 +166,7 @@ test('monitor hops /usage only for an elapsed Extra window', async () => {
   const probed = []
   const staleVm = { ...live, id: 'vm-05' }
   const monitor = createUsageProbeMonitor({
+    now: () => Date.parse('2026-12-01T12:00:00.000Z'),
     config: { interval_sec: 60, stale_sec: 300, run_on_start: false },
     listTargets: () => [live, staleVm],
     accountForVm: (vm) =>
@@ -279,6 +287,52 @@ test('codex extra: a fresh sample after the reset holds for the gap', () => {
     codex_usage_updated_at: '2026-11-26T12:07:36.000Z',
   })
   assert.equal(isUsageProbeDue({ unified }, { now }).due, false)
+})
+
+test('Codex: traffic since a stale weekly sample triggers one refresh, including after restart', async (t) => {
+  const db = createDatabase({ dbPath: ':memory:' })
+  t.after(() => db.close())
+  const logs = new UsageLogsRepo(db)
+  let now = Date.parse('2026-12-02T12:00:00Z')
+  const iso = (ms) => new Date(ms).toISOString()
+  const sampled = now - 2 * 3600_000
+  const slots = ['busy', 'idle', 'fresh'].map((id) => ({
+    ...live,
+    id,
+    platform: 'openai',
+    codex_usage: {
+      snapshot: { updated_at: iso(id === 'fresh' ? now - 1000 : sampled) },
+      windows: [{ id: '7d', reset_at: iso(now + 6 * 86400_000), used_percent: 0 }],
+    },
+  }))
+  for (const [vm_id, at] of [
+    ['busy', sampled + 1],
+    ['idle', sampled],
+    ['fresh', now - 1],
+  ]) {
+    logs.insertSummary({ request_id: vm_id, vm_id, status: 200, created_at: iso(at) })
+  }
+  const probed = []
+  const monitor = createUsageProbeMonitor({
+    now: () => now,
+    config: { stale_sec: 300 },
+    listTargets: () => slots,
+    accountForVm: (vm) => ({ unified: codexUnifiedForUsageProbe(vm.codex_usage) }),
+    vmIdsWithTrafficSince: (samples) => logs.vmIdsWithTrafficSince(samples),
+    probeOne: (vm) => {
+      probed.push(vm.id)
+      vm.codex_usage.snapshot.updated_at = iso(now)
+      return { ok: true }
+    },
+  })
+  const first = await monitor.runOnce()
+  assert.equal(first.items.find((i) => i.vm_id === 'busy').reason, 'sample_stale')
+  assert.deepEqual(probed, ['busy'])
+  now += 300_000
+  await monitor.runOnce()
+  assert.deepEqual(probed, ['busy', 'fresh'])
+  now += 300_000
+  assert.equal((await monitor.runOnce()).due, 0)
 })
 
 test('codex extra: a window still in the future stays passive', () => {

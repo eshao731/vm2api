@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { shouldProbeFable, usageProbeBackoffRemainingMs } from './crs-usage-probe.mjs'
 import { hasRefreshPresence } from './oauth-credentials.mjs'
 import { vmHasProxyPath } from './credential-refresh-monitor.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
 import { hasLiveExtraSample, hasOfficialUsageSample, parseResetMs } from '../pool/quota-window.mjs'
 export const DEFAULT_USAGE_PROBE = Object.freeze({
   enabled: false,
@@ -291,6 +292,22 @@ export function createUsageProbeMonitor(opts = {}) {
       const items = []
       const due = []
       const staleMs = config.stale_sec * 1000
+      // Codex traffic is recorded in usage_logs, not in the Claude scheduler's lastUsed map.
+      // Only look for requests after a stale sample: a completed refresh also clears idle slots.
+      let codexTraffic
+      if (opts.vmIdsWithTrafficSince) {
+        const samples = targets
+          .filter(isCodexVm)
+          .map((vm) => [vm.id, vm.codex_usage?.snapshot?.updated_at])
+          .filter(([, at]) => Date.parse(at) <= started - staleMs)
+        if (samples.length) {
+          try {
+            codexTraffic = await opts.vmIdsWithTrafficSince(samples)
+          } catch (err) {
+            opts.logger?.warn?.(`[usage-probe] traffic lookup failed: ${err?.message || err}`)
+          }
+        }
+      }
       for (const vm of targets) {
         const account = typeof opts.accountForVm === 'function' ? opts.accountForVm(vm) : null
         if (typeof opts.reconcile === 'function') {
@@ -301,7 +318,9 @@ export function createUsageProbeMonitor(opts = {}) {
           }
         }
         let active = false
-        if (typeof opts.isActive === 'function') {
+        if (opts.vmIdsWithTrafficSince && isCodexVm(vm)) {
+          active = codexTraffic?.has(vm.id) === true
+        } else if (typeof opts.isActive === 'function') {
           try {
             active = !!opts.isActive(vm, account)
           } catch (err) {

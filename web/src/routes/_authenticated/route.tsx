@@ -32,8 +32,8 @@ export const Route = createFileRoute('/_authenticated')({
 
 function Authenticated() {
   const navigate = useNavigate()
-  const onKernelPage = useRouterState({
-    select: (state) => state.location.pathname === '/wrap',
+  const pathname = useRouterState({
+    select: (state) => state.location.pathname,
   })
   const meQuery = useQuery(meQueryOptions())
   const setMe = useAuthStore((s) => s.setMe)
@@ -52,7 +52,9 @@ function Authenticated() {
   }
   return (
     <AuthenticatedLayout
-      headerActions={onKernelPage ? null : <FleetActions />}
+      headerActions={
+        pathname === '/wrap' ? null : <FleetActions pathname={pathname} />
+      }
     />
   )
 }

@@ -322,6 +322,23 @@ export class UsageLogsRepo {
     `)
   }
 
+  /** One indexed existence check per slot and sample, even for high-volume slots. */
+  async vmIdsWithTrafficSince(samples) {
+    const active = new Set()
+    for (let i = 0; i < samples.length; i += 400) {
+      const batch = samples.slice(i, i + 400)
+      const rows = await this._readRowsAsync(
+        `WITH samples(vm_id, sampled_at) AS (VALUES ${batch.map(() => '(?, ?)').join(', ')})
+         SELECT s.vm_id FROM samples s WHERE EXISTS (
+           SELECT 1 FROM usage_logs l WHERE l.vm_id = s.vm_id AND l.created_at > s.sampled_at
+         )`,
+        batch.flat(),
+      )
+      for (const row of rows) active.add(row.vm_id)
+    }
+    return active
+  }
+
   /** Cheap EXISTS: ≥1 2xx row visible to the caller (same ownerPred as request-log stats). */
   hasSuccessfulRequest({ owner_user_id = null } = {}) {
     const own = ownerPred(owner_user_id)

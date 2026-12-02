@@ -862,8 +862,7 @@ function accountForUsageProbe(vm) {
 const USAGE_ACTIVE_WINDOW_MS = 5 * 3600_000
 
 /** Serving traffic within one 5h window, or still holding pinned conversations (#163). */
-function usageProbeActive(vm, account) {
-  if (isCodexVm(vm)) return false
+function claudeUsageProbeActive(vm, account) {
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
   const lastUsed = Number(poolScheduler?.lastUsed?.get?.(id) || runtimeRepo?.get?.(id)?.last_used_at || 0)
   if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
@@ -1043,7 +1042,9 @@ usageProbeMonitor = createUsageProbeMonitor({
     isCodexVm(vm)
       ? { vm_id: vm.id, unified: codexUnifiedForUsageProbe(vm?.codex_usage || {}) }
       : accountForUsageProbe(vm),
-  isActive: usageProbeActive,
+  isActive: claudeUsageProbeActive,
+  vmIdsWithTrafficSince: (samples) => requestLog.repo.vmIdsWithTrafficSince(samples),
+  logger: console,
   reconcile: (vm, account) => {
     const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
     if (isCodexVm(vm)) {
