@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import {
   ArrowRightLeft,
@@ -288,6 +288,24 @@ function SummaryButton({
   )
 }
 
+function PoolDialogFields({
+  disabled,
+  children,
+}: {
+  disabled: boolean
+  children: ReactNode
+}) {
+  // Fieldsets lay out their contents in an anonymous box; scroll an ordinary
+  // element so the last field stays reachable above the dialog footer.
+  return (
+    <div className='min-h-0 min-w-0 flex-auto overflow-y-auto overscroll-contain pr-1'>
+      <fieldset disabled={disabled} className='min-w-0 space-y-4'>
+        {children}
+      </fieldset>
+    </div>
+  )
+}
+
 export function PoolPane({
   pool,
   failover,
@@ -505,16 +523,13 @@ export function PoolPane({
           showCloseButton={!saving}
           className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'
         >
-          <DialogHeader>
+          <DialogHeader className='shrink-0'>
             <DialogTitle>{dialogTitle}</DialogTitle>
             <DialogDescription>
               应用到草稿后，点击页面底部保存才会写入运行配置。
             </DialogDescription>
           </DialogHeader>
-          <fieldset
-            disabled={saving}
-            className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'
-          >
+          <PoolDialogFields disabled={saving}>
             {open === 'strategy' ? (
               <>
                 <StrategyCards
@@ -903,8 +918,8 @@ export function PoolPane({
                 </div>
               </>
             ) : null}
-          </fieldset>
-          <DialogFooter>
+          </PoolDialogFields>
+          <DialogFooter className='shrink-0'>
             <Button
               type='button'
               variant='outline'
