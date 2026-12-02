@@ -65,6 +65,7 @@ import { FleetPulse } from '@/features/vm/fleet-pulse'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { usePolledVmList } from '@/features/vm/use-polled-vm-list'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
@@ -145,7 +146,7 @@ function writePref(key: string, value: string) {
 
 export function VmListPage() {
   const me = useQuery(meQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions(5000))
+  const vmsQ = usePolledVmList(5000)
   const isAdmin = me.data?.role === 'admin'
   const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
