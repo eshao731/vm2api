@@ -39,9 +39,20 @@ import {
   wrapOfficialCcNoCoreCmd,
 } from '../../src/lib/oauth/official-cc-bootstrap.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { socksUidFor } from '../../src/lib/vm/vm-runtime.mjs'
+import { slotRuntimeOwner } from '../../src/lib/oauth/oauth-credentials.mjs'
 
 test('uid follows vm index', () => {
   assert.deepEqual(officialCcUidGid('vm-30'), { uid: 10030, gid: 987 })
+})
+
+test('timestamp slots have distinct, valid Linux owners for the container and its files', () => {
+  const vm = { id: 'vm-20261202140509', name: '测试槽' }
+  const owner = slotRuntimeOwner(vm)
+  assert.ok(Number.isInteger(owner.uid) && owner.uid > 10000 && owner.uid <= 0x7fffffff)
+  assert.deepEqual(officialCcUidGid(vm.id), owner)
+  assert.equal(socksUidFor(vm), String(owner.uid))
+  assert.notEqual(officialCcUidGid('vm-20261202140510').uid, owner.uid)
 })
 
 test('first-use cleanup preserves native identity, settings, credentials and backlog', () => {

@@ -45,8 +45,9 @@ describe('slot name wording', () => {
     )
     expect(html).toContain('aria-describedby="slot-name-help"')
     expect(html).toContain(
-      '名称会显示在列表中；可用的字母或数字也会用于生成槽位 ID。留空或只填中文时自动编号'
+      '留空时按北京时间生成名称和槽位 ID，格式为 vm-年月日时分秒。'
     )
+    expect(html).toContain('只填中文时，仅 ID 自动生成')
     expect(html).toContain('并发跟随设置里的全局默认')
   })
 

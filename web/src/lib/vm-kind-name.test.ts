@@ -11,6 +11,11 @@ describe('slotNameLabel', () => {
     expect(slotNameLabel({ id: 'vm-08', name: '测试槽' })).toBe('测试槽')
   })
 
+  it('shows a timestamp name before an account is bound', () => {
+    const id = 'vm-20261202140509'
+    expect(slotNameLabel({ id, name: id })).toBe(id)
+  })
+
   it('still shows the account email path for a numbered slot', () => {
     expect(
       slotNameLabel({ id: 'vm-01', name: '01', email: 'a@example.com' })

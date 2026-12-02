@@ -109,6 +109,7 @@ export function slotNameLabel(vm?: {
   const sameNumber = nameNum != null && idNum != null && nameNum === idNum
   if (rawName && rawName !== id && !sameNumber) return rawName
   const name = rawName || id
+  if (/^vm-\d{14}$/i.test(id)) return name
   if (email || (name && !/^vm-\d+$/i.test(id))) return name || '未绑定账号'
   return '未绑定账号'
 }

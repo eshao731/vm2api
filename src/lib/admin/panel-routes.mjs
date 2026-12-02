@@ -310,6 +310,7 @@ import {
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
 import { renameVmId } from '../vm/vm-rename.mjs'
+import { nextTimestampVmId } from '../vm/vm-id.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
 import {
@@ -317,8 +318,6 @@ import {
   kernelForIndex,
   normalizeOsKernel,
   normalizeTimezone,
-  nextNumericIndex,
-  padVm,
   discardSlotContainer,
   STANDARD_LOCALE,
 } from '../vm/vm-runtime.mjs'
@@ -7148,22 +7147,15 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && p === '/api/panel/vms/create') {
         const body = await readBody(req, 32 * 1024)
         const existing = listVms(cfg.paths.project)
-        // Usage, billing and account rows stay keyed by a deleted VM's id; handing that
-        // id to a new slot makes it show the old account and spend. Auto-numbering skips them.
-        const historic = (accountQuota?.snapshot?.().accounts || []).flatMap((a) => [
-          { id: a.vm_id },
-          { id: a.account_id },
-        ])
-        const idx = nextNumericIndex([...existing, ...historic])
-        const rawId = body.id || 'vm-' + padVm(idx)
-        const id = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')
-        if (!isValidVmId(id)) return json(res, 400, { ok: false, error: { message: 'invalid id' } })
+        const requestedId = body.id ? String(body.id).replace(/[^a-zA-Z0-9_-]/g, '') : null
+        if (requestedId !== null && !isValidVmId(requestedId)) {
+          return json(res, 400, { ok: false, error: { message: 'invalid id' } })
+        }
         const vmsDir = path.join(cfg.paths.project, 'vms')
         fs.mkdirSync(vmsDir, { recursive: true })
-        const vmPath = path.join(vmsDir, id + '.json')
-        if (fs.existsSync(vmPath)) {
-          return json(res, 409, { ok: false, error: { message: 'vm id exists' } })
-        }
+        const idExists = (key) => fs.existsSync(path.join(vmsDir, key + '.json'))
+        const idConflict = () => json(res, 409, { ok: false, error: { message: 'vm id exists' } })
+        if (requestedId && idExists(requestedId)) return idConflict()
         const ident = panelIdentity(req)
         if (ident.role === 'user') {
           const ownerId = normalizeOwnerId(req.panelUserId)
@@ -7199,7 +7191,7 @@ export function createPanelHandler(ctx) {
           explicitKernel ||
           (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
             ? afoCfg.default_anthropic_kernel
-            : kernelForIndex(idx))
+            : kernelForIndex(existing.length + 1))
         const cragDebian13Create = isCragDebian13Kernel(wantKernel)
         let nodeId = body.node_id ? String(body.node_id) : null
         if (codexCreate && cragDebian13Create) {
@@ -7398,7 +7390,18 @@ export function createPanelHandler(ctx) {
             error: { code: 'invalid_locale', message: `语言必须是 ${SLOT_LOCALES.join('、')}` },
           })
         }
-        let displayLabel = padVm(idx)
+        // Allocate after async preflight: another create may have written the same second's ID.
+        // Historical account rows still own their IDs even after the VM has been deleted.
+        let id = requestedId
+        if (id === null) {
+          const historic = new Set((accountQuota?.snapshot?.().accounts || []).flatMap((a) => [a.vm_id, a.account_id]))
+          id = nextTimestampVmId((key) => historic.has(key) || idExists(key))
+        } else if (idExists(id)) {
+          releasePlacement()
+          return idConflict()
+        }
+        const vmPath = path.join(vmsDir, id + '.json')
+        let displayLabel = id
         if (body.name != null && String(body.name).trim() !== '') {
           const parsedName = parseVmDisplayName(body.name)
           if (!parsedName.ok) {

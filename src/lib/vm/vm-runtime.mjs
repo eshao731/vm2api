@@ -38,7 +38,12 @@ import {
   resolveSlotPersonaPreset,
 } from './slot-engine.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
-import { ensureSlotClaudeOwnership, chownSlotRuntimeFile, replaceSlotOwnedFile } from '../oauth/oauth-credentials.mjs'
+import {
+  ensureSlotClaudeOwnership,
+  chownSlotRuntimeFile,
+  replaceSlotOwnedFile,
+  slotRuntimeOwner,
+} from '../oauth/oauth-credentials.mjs'
 import {
   cragSlotArch,
   cragV2KernelWrapperScript,
@@ -128,7 +133,6 @@ const WORKER_BIN = resolvePackagedBin('kin-worker', {
   includeRepoRoot: false,
 })
 const GID = String(process.env.KIN_VM_GID || 987)
-const UID_BASE = Number(process.env.KIN_VM_UID_BASE || 10000)
 const KVM_MEMORY_OVERHEAD_MIB = 512
 const NET = process.env.KIN_VM_NETWORK || 'bridge'
 const PUBLIC_IP = process.env.PUBLIC_HOST || '166.88.96.199'
@@ -306,8 +310,7 @@ export function discardSlotContainer(vmId, { run = sh } = {}) {
 }
 
 export function officialCcUidGid(vmId) {
-  const n = parseVmIndex(vmId) || 1
-  return { uid: UID_BASE + n, gid: Number(process.env.KIN_VM_GID || GID) }
+  return slotRuntimeOwner({ id: vmId })
 }
 
 export function displayName(vmId) {
@@ -761,8 +764,7 @@ function vmWantsOuterSocks(vm) {
 }
 
 export function socksUidFor(vm) {
-  const n = parseVmIndex(vm?.id) || parseVmIndex(vm?.name) || 1
-  return String(UID_BASE + n)
+  return String(slotRuntimeOwner(vm).uid)
 }
 
 export function ensureOuterSocks(vm) {

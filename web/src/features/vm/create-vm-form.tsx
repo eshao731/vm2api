@@ -934,12 +934,12 @@ export function CreateVmForm({
           aria-describedby='slot-name-help'
           value={d.name}
           onChange={(e) => d.setName(e.target.value)}
-          placeholder='留空自动编号，如 vm-08'
+          placeholder='留空自动生成，如 vm-20261202140509'
           className='max-w-sm'
         />
         <p id='slot-name-help' className='text-xs text-muted-foreground'>
-          名称会显示在列表中；可用的字母或数字也会用于生成槽位
-          ID。留空或只填中文时自动编号。
+          留空时按北京时间生成名称和槽位 ID，格式为 vm-年月日时分秒。
+          自定义名称会显示在列表中；只填中文时，仅 ID 自动生成。
         </p>
         <p className='text-xs text-muted-foreground'>
           并发跟随设置里的全局默认（创建后可在槽位详情钉住单槽值）。

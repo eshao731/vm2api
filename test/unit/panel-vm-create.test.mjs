@@ -241,22 +241,35 @@ test('create returns the persisted VM when runtime start fails', async () => {
   }
 })
 
-test('auto-numbering skips ids a deleted VM left behind in account history', async () => {
+test('automatic IDs use Beijing time and skip occupied seconds across midnight', async (t) => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-31T15:59:57Z'))
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-history-'))
   try {
-    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'vms', 'vm-01.json'), JSON.stringify({ id: 'vm-01', name: '01' }))
-    // vm-02 was deleted; its account row (with email and spend) still carries vm_id 'vm-02'.
-    const accountQuota = { snapshot: () => ({ accounts: [{ account_id: 'uuid-old', vm_id: 'vm-02' }] }) }
-    const { handlePanel, response } = makeCreateHandler(
-      root,
-      { start: false, auto_allocate_proxy: false },
-      undefined,
-      accountQuota,
-    )
-    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
-    assert.equal(response.status, 200, response.body?.error?.message || JSON.stringify(response.body))
-    assert.equal(response.body?.data?.vm?.id, 'vm-03', 'a fresh slot must not inherit vm-02 history')
+    const dir = path.join(root, 'vms')
+    fs.mkdirSync(dir, { recursive: true })
+    const existing = { id: 'vm-20261231235957', name: '原槽位' }
+    fs.writeFileSync(path.join(dir, existing.id + '.json'), JSON.stringify(existing))
+    const accountQuota = {
+      snapshot: () => ({ accounts: [{ vm_id: 'vm-20261231235958', account_id: 'vm-20261231235959' }] }),
+    }
+    const create = async (name) => {
+      const { handlePanel, response } = makeCreateHandler(
+        root,
+        { name, start: false, runtime_type: 'kvm' },
+        undefined,
+        accountQuota,
+        { probeLocalKvm: async () => ({ ok: true }) },
+      )
+      await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+      assert.equal(response.status, 200, JSON.stringify(response.body))
+      const { id } = response.body.data.vm
+      return JSON.parse(fs.readFileSync(path.join(dir, id + '.json'), 'utf8'))
+    }
+    const [automatic, custom] = await Promise.all([create(''), create('测试槽')])
+    assert.deepEqual([automatic.id, custom.id].sort(), ['vm-20270101000000', 'vm-20270101000001'])
+    assert.equal(automatic.name, automatic.id)
+    assert.equal(custom.name, '测试槽')
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, existing.id + '.json'), 'utf8')), existing)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -344,7 +357,10 @@ test('create kvm returns 409 when local probe is unavailable', async () => {
     await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
     assert.equal(response.status, 409)
     assert.equal(response.body?.error?.code, 'kvm_unavailable')
-    assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-01.json')), false)
+    assert.deepEqual(
+      fs.readdirSync(path.join(root, 'vms')).filter((name) => name.endsWith('.json')),
+      [],
+    )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

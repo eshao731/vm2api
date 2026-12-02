@@ -148,7 +148,10 @@ test('auto placement releases its reservation when required packages are missing
       assert.equal(response.status, 409)
       assert.equal(response.body.error.code, 'kernel_package_missing')
       assert.equal(released, 1)
-      assert.equal(fs.existsSync(path.join(root, 'vms/vm-01.json')), false)
+      assert.deepEqual(
+        fs.readdirSync(path.join(root, 'vms')).filter((name) => name.endsWith('.json')),
+        [],
+      )
     },
     { packages: false },
   )()

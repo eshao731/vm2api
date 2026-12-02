@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
+import { slotRuntimeIndex } from '../vm/vm-id.mjs'
 import { applyClearUnschedulable, applyUnschedulable, migrateScheduleRecord } from '../pool/schedule-state.mjs'
 import {
   credentialModeFromOauth,
@@ -513,15 +514,9 @@ export function readWorkerCredentialFile(homeDir) {
 }
 const SLOT_CLAUDE_FILES = ['credentials.json', 'credentials.json.lock', '.credentials.json']
 
-function slotIndexFromText(value) {
-  const s = String(value || '')
-  const m = s.match(/^vm-(\d+)$/i) || s.match(/^0*(\d+)$/)
-  return m ? Number(m[1]) : null
-}
-
 /** Container --user. Non-numeric ids share index 1, matching socksUidFor. */
 export function slotRuntimeOwner(vm) {
-  const n = slotIndexFromText(vm?.id) || slotIndexFromText(vm?.name) || 1
+  const n = slotRuntimeIndex(vm?.id) || slotRuntimeIndex(vm?.name) || 1
   const base = Number(process.env.KIN_VM_UID_BASE || 10000)
   const gid = Number(process.env.KIN_VM_GID || 987)
   return {
