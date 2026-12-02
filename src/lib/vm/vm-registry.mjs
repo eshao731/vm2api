@@ -348,13 +348,13 @@ export function persistCodexUsage(
     }
   }
   const merged = { ...cached, ...(fromHeaders || {}), ...(extra || {}) }
+  // An explicit exhaustion response invalidates stale credits even without a local timer.
+  if (quotaExceeded || limitedUntil) delete vm.codex.credits
   if (limitedUntil) {
     merged.codex_limited_until = new Date(limitedUntil).toISOString()
-    // The refusal outranks any credits reading until a newer one arrives.
-    delete vm.codex.credits
   } else {
     const credits = codexCreditsFromHeaders(headers || {}, now)
-    if (credits) vm.codex.credits = credits
+    if (credits && !quotaExceeded) vm.codex.credits = credits
     const parked = codexQuotaPark({ ...merged, codex_limited_until: null }, now, {
       waiveWindowCaps: hasSpendableCodexCredits(vm, now),
     })

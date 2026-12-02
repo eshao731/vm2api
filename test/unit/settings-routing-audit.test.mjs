@@ -547,3 +547,35 @@ test('P4: PUT /admin/routing shares validation and rollback behavior with PUT /a
   assert.ok(reloaded >= 1, 'failed /admin/routing persist must trigger restoreRoutingRuntime reload')
   void restored
 })
+
+test('panel rejects invalid global slot cooldowns and accepts zero, seconds and automatic mode', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-cooldown-routing-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: {} }
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const { invoke } = makePanelHarness({
+    projectRoot: root,
+    routingConfig,
+    persistRoutingPatch: (patch) => runtime.persistRoutingPatch(patch),
+  })
+  for (const value of [0.5, '0', '', 2147483648, 17, 0, -1, -19, null]) {
+    const res = await invoke('PUT', { failover: { slot_cooldown_seconds: value } })
+    if ([17, 0, -1, -19, null].includes(value)) {
+      assert.equal(res.status, 200, JSON.stringify(res.body))
+      assert.equal(res.body.data.failover.slot_cooldown_seconds, value)
+      assert.equal(JSON.parse(fs.readFileSync(routingFile)).failover.slot_cooldown_seconds, value)
+    } else {
+      assert.equal(res.status, 400)
+      assert.equal(res.body.error.code, 'invalid_slot_cooldown')
+    }
+  }
+})

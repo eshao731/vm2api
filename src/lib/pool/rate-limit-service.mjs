@@ -9,6 +9,7 @@
  * clears these columns. Only a live `5h-status=allowed` header or the reset
  * passing lifts a rate limit.
  */
+import { slotCooldownUntil } from './slot-cooldown.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { getDb, getPgPool, isDbOpen } from '../db/database.mjs'
 import { extraHeadersFromLimitError, parseResetMs, WINDOW_5H_MS } from './quota-window.mjs'
@@ -511,6 +512,7 @@ export class RateLimitService {
     vmId,
     result = {},
     policy = null,
+    cooldownSeconds = null,
     now = Date.now(),
     requestStartedAt = null,
     resetGenerations = null,
@@ -547,14 +549,14 @@ export class RateLimitService {
       if (Number(result?.status) === 429) {
         this.requestUsageProbe({ accountId, vmId, now })
       }
-      return this.handle429({ accountId, vmId, result, now, requestStartedAt, resetGenerations })
+      return this.handle429({ accountId, vmId, result, now, requestStartedAt, resetGenerations, cooldownSeconds })
     }
     if (Number(result?.status) === 429) {
       this.requestUsageProbe({ accountId, vmId, now })
     }
     if (reason === 'rate_limited_unknown') return null
     if (reason === 'provider_overloaded' && Number(result?.status) === 529) {
-      return this.handle529({ accountId, vmId, now })
+      return this.handle529({ accountId, vmId, now, cooldownSeconds })
     }
     return null
   }
@@ -598,7 +600,15 @@ export class RateLimitService {
     return this.requestUsageProbe({ accountId, vmId, now })
   }
 
-  handle429({ accountId, vmId, result = {}, now = Date.now(), requestStartedAt = null, resetGenerations = null }) {
+  handle429({
+    accountId,
+    vmId,
+    result = {},
+    now = Date.now(),
+    requestStartedAt = null,
+    resetGenerations = null,
+    cooldownSeconds = null,
+  }) {
     const headers = extraHeadersFromLimitError(bodyMessage(result.body), result.headers || {}, now)
     const parsed = anthropic429Reset(headers, now)
     const targetWindow = infer429Window(headers, parsed)
@@ -611,7 +621,9 @@ export class RateLimitService {
       return null
     }
     const fallback = !parsed
-    const resetAt = parsed?.resetAt || now + this.config.fallback_cooldown_min * 60_000
+    const resetAt =
+      parsed?.resetAt || slotCooldownUntil(cooldownSeconds, now + this.config.fallback_cooldown_min * 60_000, now)
+    if (!resetAt) return null
     const windowEnd = parsed?.fiveHourReset || (parsed?.window === '7d' ? null : resetAt)
     const patch = {
       vmId,
@@ -640,8 +652,9 @@ export class RateLimitService {
     return { kind: 'rate_limited', until: resetAt, window: parsed?.window || null, fallback }
   }
 
-  handle529({ accountId, vmId, now = Date.now() }) {
-    const until = now + this.config.overload_cooldown_min * 60_000
+  handle529({ accountId, vmId, now = Date.now(), cooldownSeconds = null }) {
+    const until = slotCooldownUntil(cooldownSeconds, now + this.config.overload_cooldown_min * 60_000, now)
+    if (!until) return null
     const patch = { vmId, overloadUntil: until }
     this._lastWindowPatch.delete(accountId)
     if (this._resolvePgPool()) {

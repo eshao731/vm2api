@@ -1321,3 +1321,33 @@ test('rejected replay diagnostics identify the structure without exposing caller
   assert.doesNotMatch(JSON.stringify(shape), /private|item_test/)
   assert.equal(rejectedReplayIdShape(body, { message: 'invalid_id_prefix' }), null)
 })
+
+test('global slot cooldown sets the GPT account park, including zero, without dropping an explicit deadline', async (t) => {
+  for (const [seconds, headers, expected] of [
+    [null, {}, 60],
+    [-1, {}, 60],
+    [-7, {}, 60],
+    [0, {}, 0],
+    [7, {}, 7],
+    [0, { 'retry-after': '33' }, 33],
+  ]) {
+    const fx = fixture(t, {
+      hop: async () => ({
+        ok: false,
+        status: 429,
+        headers,
+        body: { error: { code: 'rate_limited' } },
+      }),
+    })
+    fx.args.routing.failover = { slot_cooldown_seconds: seconds }
+    const start = Date.now()
+    await handleCodexProtocol(fx.args)
+    const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms/gpt-a.json'), 'utf8'))
+    const until = vm.codex?.extra?.codex_limited_until
+    if (expected === 0) assert.equal(until, undefined)
+    else {
+      assert.ok(Date.parse(until) >= start + expected * 1000, String(until))
+      assert.ok(Date.parse(until) <= Date.now() + expected * 1000, String(until))
+    }
+  }
+})

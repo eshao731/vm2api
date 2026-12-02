@@ -1870,3 +1870,78 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before);
     }
 }
+
+#[tokio::test]
+async fn global_slot_cooldown_controls_new_node_and_model_penalties_after_config_sync() {
+    for (seconds, class, code, retry, expected_ms) in [
+        (None, ErrorClass::Server5xx, 503, None, 30_000),
+        (Some(9), ErrorClass::Transport, 502, Some(90), 9_000),
+        (Some(0), ErrorClass::Server5xx, 503, None, 0),
+        (Some(0), ErrorClass::Overloaded529, 529, None, 0),
+        (Some(80), ErrorClass::Overloaded529, 529, Some(10), 80_000),
+        (Some(0), ErrorClass::PermanentBan, 403, None, 0),
+        (Some(0), ErrorClass::QuotaExhausted, 429, Some(45), 45_000),
+    ] {
+        let pool = PoolConfig {
+            id: "p1".into(),
+            members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+            ..Default::default()
+        };
+        let nodes = vec![node_cfg("claude_vm:n1", "n1", 5, 10, 2, 2)];
+        let eng = boot_pool(
+            EngineOptions::default(),
+            pool.clone(),
+            nodes.clone(),
+            vec![],
+        );
+        let first = eng.acquire(req("r1", "p1", "m", "s")).await.unwrap();
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: ConfigSnapshot {
+                config_version: 2,
+                pools: vec![pool],
+                nodes,
+                slot_cooldown_seconds: seconds,
+                ..Default::default()
+            },
+        });
+        let start = scheduler_core::now_ms();
+        eng.release(ReleaseRequest {
+            lease_id: first.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(code),
+            error_class: Some(class),
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: retry,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+        let (mut until, _, banned, _) = eng.node_health_snapshot("claude_vm:n1");
+        if class == ErrorClass::PermanentBan {
+            assert!(banned);
+            continue;
+        }
+        if class == ErrorClass::Overloaded529 && expected_ms > 0 {
+            assert_eq!(until, 0, "a model cooldown must not park the entire slot");
+            let penalties = eng
+                .drain_persistence(DrainRequest::default())
+                .unwrap()
+                .penalty_upserts;
+            assert_eq!(penalties.len(), 1);
+            assert_eq!(penalties[0].model_scope, "m");
+            until = penalties[0].cooldown_until_ms;
+        }
+        if expected_ms == 0 {
+            assert_eq!(until, 0);
+            assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 0);
+            let second = eng.acquire(req("r2", "p1", "m", "s")).await.unwrap();
+            assert_eq!(second.selected_node.node_key, "claude_vm:n1");
+        } else {
+            assert!(
+                (start + expected_ms..=scheduler_core::now_ms() + expected_ms).contains(&until)
+            );
+        }
+    }
+}

@@ -248,3 +248,11 @@ test('scheduler-runtime uses readVmTempPark SSOT on legacy skewed expired top-le
   assert.equal(afterExpiry.temp_unschedulable_until_ms, 0)
   assert.equal(afterExpiry.temp_unschedulable_reason, null)
 })
+
+test('live scheduler snapshots distinguish a zero cooldown from automatic and fixed seconds', () => {
+  const { runtime, routing } = makeRuntime()
+  for (const seconds of [undefined, -1, -12, 0, 11, null]) {
+    routing.failover = { slot_cooldown_seconds: seconds }
+    assert.equal(runtime.buildConfigSnapshot().slot_cooldown_seconds, seconds >= 0 ? seconds : null)
+  }
+})

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto'
+import { slotCooldownSeconds, slotCooldownUntil } from './slot-cooldown.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
   isFableModel,
   repairAnthropicRequest,
+  resetFromHeaders,
   shouldContinue,
 } from './upstream-error-policy.mjs'
 import { listQuotaFromHeaders } from './quota-window.mjs'
@@ -691,6 +693,27 @@ export function adoptProviderResponseHeaders(result) {
   }
   result.headers = merged
   return result
+}
+
+function overrideSlotCooldown(policy, config, result, requiredUntil = null) {
+  const seconds = slotCooldownSeconds(config)
+  if (
+    seconds == null ||
+    policy.action !== 'continue-and-cooldown' ||
+    !Number.isFinite(policy.cooldownUntil) ||
+    policy.cooldownUntil >= Number.MAX_SAFE_INTEGER ||
+    policy.pauseSchedule
+  )
+    return policy
+  const now = Date.now()
+  const reset = Number(result?.status) === 429 ? resetFromHeaders(result?.headers, now) : null
+  const until = slotCooldownUntil(seconds, policy.cooldownUntil, now, Math.max(requiredUntil || 0, reset || 0))
+  return attachFailureDecision({
+    ...policy,
+    decision: undefined,
+    action: until ? policy.action : 'continue',
+    cooldownUntil: until,
+  })
 }
 
 function applyCooldown(scheduler, selected, policy, model, { diagnosticPin = false } = {}) {
@@ -1647,6 +1670,7 @@ export class FailoverRunner {
           const hardBlock =
             !result?.committed && !pinVmId
               ? this.rateLimitService?.handleUpstreamError?.({
+                  cooldownSeconds: slotCooldownSeconds(this.config),
                   accountId: selected.accountId,
                   vmId: selected.vmId,
                   result,
@@ -1707,6 +1731,7 @@ export class FailoverRunner {
             opaque429Tracker.clear(selected.accountId, model)
           }
 
+          policy = overrideSlotCooldown(policy, this.config, result, hardBlock?.until)
           lastResult = result
           lastPolicy = policy
           this.noteUnitHealth(selected, policy, result, { sessionKey: stickyKey || resolvedSessionId })
@@ -2035,6 +2060,7 @@ export class FailoverRunner {
             },
             this.scheduler?.accountQuota,
           )
+          policy = overrideSlotCooldown(policy, this.config, result)
           lastResult = result
           lastPolicy = policy
           this.noteUnitHealth(selected, policy, result, { sessionKey: stickyKey || resolvedSessionId })

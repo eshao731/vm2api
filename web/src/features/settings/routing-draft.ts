@@ -41,6 +41,7 @@ export const POOL_DEFAULTS = {
 }
 
 export const FAILOVER_DEFAULTS = {
+  slot_cooldown_seconds: -1,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,

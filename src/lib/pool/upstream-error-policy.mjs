@@ -129,7 +129,7 @@ function header(headers, name) {
   return null
 }
 
-function resetFromHeaders(headers, now = Date.now()) {
+export function resetFromHeaders(headers, now = Date.now()) {
   const retryAfter = header(headers, 'retry-after')
   if (retryAfter != null) {
     const seconds = Number(retryAfter)

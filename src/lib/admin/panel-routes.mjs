@@ -3,6 +3,7 @@
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
+import { validateSlotCooldownPatch } from '../pool/slot-cooldown.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -2210,6 +2211,7 @@ export function createPanelHandler(ctx) {
       }
       validateInferenceWebsocketPatch(body)
       validateGeminiRoutingPatch(body)
+      validateSlotCooldownPatch(body)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
       validateRedactionPatch(body)

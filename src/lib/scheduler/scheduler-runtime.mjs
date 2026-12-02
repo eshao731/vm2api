@@ -20,6 +20,7 @@
  *   `commitLease`, `releaseLease`, `explainDispatch`, `unrestNode`, `querySticky`,
  *   `deleteSticky`, `subscribeEvents`, `syncConfigNow`, `pushTelemetryNow`).
  */
+import { slotCooldownSeconds } from '../pool/slot-cooldown.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -2689,6 +2690,7 @@ export class SchedulerRuntime {
     const snapshot = {
       config_version: version,
       global_prompt_policy: resolveGlobalPromptPolicy(routing),
+      slot_cooldown_seconds: slotCooldownSeconds(routing.failover),
       trusted_downgrade_pool_ids: [...trustedDowngradeSet],
       pools,
       nodes,

@@ -417,3 +417,19 @@ test('PG mode: 200 session windows batch asynchronously with 0 sync repo calls; 
   assert.deepEqual(updAcct?.params[0], expectedOrder)
   assert.deepEqual(insRt?.params[0], expectedOrder)
 })
+
+test('global slot cooldown controls local 429 and overload fallback writes while retaining confirmed resets', (t) => {
+  const { service, runtimeRepo, close } = setup()
+  t.after(close)
+  const input = { accountId: 'acc-1', vmId: 'vm-01', now: 1710000000000 }
+  const quota = { ...input, policy: quotaPolicy, result: limitResult('limit reached') }
+  const overload = { ...input, policy: { scope: 'provider', reason: 'provider_overloaded' }, result: { status: 529 } }
+  for (const failure of [quota, overload]) {
+    assert.equal(service.handleUpstreamError({ ...failure, cooldownSeconds: 0 }), null)
+    assert.equal(hardBlockOf(runtimeRepo.get('acc-1'), input.now), null)
+  }
+  assert.equal(service.handleUpstreamError({ ...overload, cooldownSeconds: 7 }).until, input.now + 7000)
+  assert.equal(service.handleUpstreamError({ ...quota, cooldownSeconds: 9 }).until, input.now + 9000)
+  quota.result.headers = { 'retry-after': '22' }
+  assert.equal(service.handleUpstreamError({ ...quota, cooldownSeconds: 0 }).until, input.now + 22000)
+})

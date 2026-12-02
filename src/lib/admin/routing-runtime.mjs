@@ -49,6 +49,7 @@ import {
   validateInferenceWebsocketPatch,
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
+import { validateSlotCooldownPatch } from '../pool/slot-cooldown.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import { callGeminiHost } from '../gemini/routes.mjs'
 import {
@@ -611,6 +612,7 @@ export function createRoutingRuntime(ctx) {
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
     validateInferenceWebsocketPatch(body)
     validateGeminiRoutingPatch(body)
+    validateSlotCooldownPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null

@@ -142,6 +142,9 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
+    /// None keeps the adaptive timers; zero disables new local cooldowns.
+    #[serde(default)]
+    pub slot_cooldown_seconds: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -19,6 +19,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SEAT_CAP_MAX, SeatCells } from '@/components/scheduler-viz'
@@ -334,7 +335,26 @@ export function PoolPane({
     previousOpen.current = open
   }, [open])
 
+  const [cooldownInput, setCooldownInput] = useState(
+    String(FAILOVER_DEFAULTS.slot_cooldown_seconds)
+  )
+  const cooldownSeconds =
+    cooldownInput === ''
+      ? FAILOVER_DEFAULTS.slot_cooldown_seconds
+      : Number(cooldownInput)
+  const validCooldown =
+    cooldownInput === '' ||
+    (/^-?\d+$/.test(cooldownInput) &&
+      Number.isSafeInteger(cooldownSeconds) &&
+      cooldownSeconds <= 2_147_483_647)
+
   const begin = (kind: PoolDialog) => {
+    setCooldownInput(
+      String(
+        failover.slot_cooldown_seconds ??
+          FAILOVER_DEFAULTS.slot_cooldown_seconds
+      )
+    )
     setDrafts({
       pool: { ...pool },
       failover: { ...failover },
@@ -352,7 +372,7 @@ export function PoolPane({
     }))
   }
   const apply = () => {
-    if (!open || saving) return
+    if (!open || saving || (open === 'retry' && !validCooldown)) return
     const poolDraft = drafts.pool
     const failoverDraft = drafts.failover
     const inferenceDraft = drafts.inference
@@ -382,6 +402,7 @@ export function PoolPane({
         max_account_switches: failoverDraft.max_account_switches,
         max_total_attempts: failoverDraft.max_total_attempts,
         total_retry_deadline_ms: failoverDraft.total_retry_deadline_ms,
+        slot_cooldown_seconds: cooldownSeconds,
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
         same_account_retry_max_hop_ms:
           failoverDraft.same_account_retry_max_hop_ms,
@@ -649,6 +670,27 @@ export function PoolPane({
             ) : null}
             {open === 'retry' ? (
               <>
+                <div className='space-y-2'>
+                  <Label htmlFor='slot-cooldown-seconds'>
+                    全局槽位冷却时间（秒）
+                  </Label>
+                  <Input
+                    id='slot-cooldown-seconds'
+                    placeholder='-1'
+                    value={cooldownInput}
+                    onChange={(event) => setCooldownInput(event.target.value)}
+                    aria-invalid={!validCooldown}
+                    aria-describedby='slot-cooldown-hint'
+                  />
+                  <p
+                    id='slot-cooldown-hint'
+                    className='text-xs text-muted-foreground'
+                  >
+                    {validCooldown
+                      ? '负数（默认 -1）沿用原策略；0 关闭本地冷却；正整数覆盖新触发的槽位和模型冷却。上游明确的限流期限和额度限制仍然有效。'
+                      : '请输入整数秒（最大 2147483647），或留空恢复默认值 -1。'}
+                  </p>
+                </div>
                 <SliderSetting
                   id='failover-total-deadline'
                   label='总重试时限'
@@ -874,7 +916,7 @@ export function PoolPane({
             </Button>
             <Button
               type='button'
-              disabled={saving}
+              disabled={saving || (open === 'retry' && !validCooldown)}
               className='min-h-11'
               onClick={apply}
             >

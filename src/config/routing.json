@@ -72,6 +72,7 @@
     "worker_health_ttl_ms": 5000
   },
   "failover": {
+    "slot_cooldown_seconds": -1,
     "max_total_attempts": 12,
     "max_account_switches": 3,
     "max_same_account_retries": 3,

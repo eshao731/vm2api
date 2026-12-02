@@ -179,6 +179,7 @@ pub fn apply_failure(
     sink_counter: &AtomicU64,
     delta_ring: &DirtyDeltaRing,
     events: &EventRingBuffer,
+    slot_cooldown_seconds: Option<u32>,
     now_ms: u64,
 ) -> FailureVerdict {
     // 1. Classify request faults that MUST NOT penalize or cool down the node.
@@ -260,6 +261,33 @@ pub fn apply_failure(
 
     {
         let mut st = node_rt.inner.lock();
+        let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+        let configured = slot_cooldown_seconds.map(|s| u64::from(s) * 1000);
+        // A confirmed quota reset / rate-limit deadline is independent of local backoff.
+        let minimum = if effective_class == ErrorClass::QuotaExhausted || failure.http_status == 429
+        {
+            failure
+                .quota_headers
+                .as_ref()
+                .and_then(|q| q.resets_at_ms)
+                .map(|t| t.saturating_sub(now_ms))
+                .unwrap_or(0)
+                .max(retry_ms.unwrap_or(0))
+        } else {
+            0
+        };
+        let configured = configured.map(|ms| ms.max(minimum));
+        // Local timer policy must not suppress failure attribution or poison detection.
+        if matches!(
+            effective_class,
+            ErrorClass::Server5xx
+                | ErrorClass::Transport
+                | ErrorClass::Timeout
+                | ErrorClass::Client4xx
+                | ErrorClass::Unknown
+        ) {
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        }
         match effective_class {
             ErrorClass::RateLimit429 => {
                 // Always sink on 429 within tier to prevent hammering the same node.
@@ -269,8 +297,9 @@ pub fn apply_failure(
 
                 // If explicit long retry-after (>5s) or already elevated failures/quota >= 90%,
                 // also apply model-level cooldown (without amplifying on probe failure).
-                let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
-                if retry_ms.is_some_and(|ms| ms > 5_000) || st.max_quota_pct() >= 90.0 {
+                if configured != Some(0)
+                    && (retry_ms.is_some_and(|ms| ms > 5_000) || st.max_quota_pct() >= 90.0)
+                {
                     let entry = st.model_cooldowns.entry(lease.model.clone()).or_insert(
                         ModelCooldownEntry {
                             until_ms: 0,
@@ -286,7 +315,9 @@ pub fn apply_failure(
                             (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
                         s
                     };
-                    let dur_ms = retry_ms.unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
+                    let dur_ms = configured
+                        .or(retry_ms)
+                        .unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
                     entry.until_ms = now_ms.saturating_add(dur_ms);
                     entry.reason = CompactString::const_new("rate_limit_429");
                     emit_cooldown_detail = Some(format!("model={} dur_ms={dur_ms}", lease.model));
@@ -306,6 +337,7 @@ pub fn apply_failure(
                     }
                 }
             }
+            _ if configured == Some(0) => {}
             ErrorClass::Overloaded529 => {
                 let entry =
                     st.model_cooldowns
@@ -323,9 +355,8 @@ pub fn apply_failure(
                         (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
                 };
-                let dur_ms = failure
-                    .retry_after_sec
-                    .map(|s| s.saturating_mul(1000))
+                let dur_ms = configured
+                    .or(retry_ms)
                     .unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
                 entry.until_ms = now_ms.saturating_add(dur_ms);
                 entry.reason = CompactString::const_new("overloaded_529");
@@ -359,11 +390,14 @@ pub fn apply_failure(
                         (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
                 };
-                let dur_ms = failure
-                    .quota_headers
-                    .as_ref()
-                    .and_then(|q| q.resets_at_ms)
-                    .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                let dur_ms = configured
+                    .or_else(|| {
+                        failure
+                            .quota_headers
+                            .as_ref()
+                            .and_then(|q| q.resets_at_ms)
+                            .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                    })
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
                 st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
@@ -389,7 +423,6 @@ pub fn apply_failure(
             | ErrorClass::Timeout
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
-                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                 let step = if lease.is_probe_one {
                     st.node_cooldown_step
                 } else {
@@ -398,9 +431,8 @@ pub fn apply_failure(
                         (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
                 };
-                let dur_ms = failure
-                    .retry_after_sec
-                    .map(|s| s.saturating_mul(1000))
+                let dur_ms = configured
+                    .or(retry_ms)
                     .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
                 st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
                 st.node_cooldown_reason =

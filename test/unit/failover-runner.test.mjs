@@ -3925,3 +3925,32 @@ test('issue #2316: request_attempts.upstreamStatus prefers providerResult.http_s
   })
   assert.equal(real502.completedAttempts[0].data.upstreamStatus, 502)
 })
+
+test('global slot cooldown overrides the local credential failure timer without suppressing failover', async () => {
+  for (const seconds of [0, 8]) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const runner = new FailoverRunner({ scheduler, config: { slot_cooldown_seconds: seconds } })
+    const start = Date.now()
+    const result = await runner.run({
+      requestId: 'global-cooldown-' + seconds,
+      model: 'claude-opus-test',
+      canonicalBody: { model: 'claude-opus-test' },
+      callAttempt: ({ candidate: c }) =>
+        c.accountId === 'account-1'
+          ? {
+              ok: false,
+              status: 400,
+              credential_ensure_failed: true,
+              terminalState: 'rejected',
+              body: { error: { type: 'worker_error', code: 'refresh_failed', message: 'OAuth refresh failed' } },
+            }
+          : success(),
+    })
+    assert.equal(result.accountId, 'account-2')
+    assert.equal(scheduler.cooldowns.length, seconds === 0 ? 0 : 1)
+    if (seconds) {
+      const until = scheduler.cooldowns[0].update.until
+      assert.ok(until >= start + seconds * 1000 && until <= Date.now() + seconds * 1000)
+    }
+  }
+})

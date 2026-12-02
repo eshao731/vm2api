@@ -2,6 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
+import { slotCooldownSeconds, slotCooldownUntil } from '../pool/slot-cooldown.mjs'
 import {
   codexViewOfResponsesHistory,
   rejectedAgentReplayShape,
@@ -296,7 +297,15 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
-function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
+function ingestCodexHop(
+  projectRoot,
+  vmId,
+  result,
+  now = Date.now(),
+  policy = null,
+  schedulerRuntime = null,
+  failover = null,
+) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
@@ -305,10 +314,17 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   const isUsageLimitFailure = failureDecision?.reason === 'usage_limit_reached'
   if (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure)) {
     const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
-    limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
+    const retry = parseRetryAfterSec(headers)
+    const requiredUntil = Math.max(extra && park.limited ? park.until : 0, retry ? now + retry * 1000 : 0)
+    limitedUntil = slotCooldownUntil(
+      slotCooldownSeconds(failover),
+      park.until || now + CODEX_DEFAULT_PARK_MS,
+      now,
+      requiredUntil,
+    )
     quotaExceeded = isUsageLimitFailure
   }
-  if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
+  if (!quotaExceeded && !extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
   if (
     updated &&
@@ -1554,7 +1570,15 @@ export async function handleCodexProtocol({
       }
       const staleCredential = credentialWasReplaced()
       if (!staleCredential) {
-        ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+        ingestCodexHop(
+          projectRoot,
+          vm.id,
+          result,
+          Date.now(),
+          normalizeCodexRouting(routing.codex).quota,
+          rt,
+          routing.failover,
+        )
       }
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
@@ -2237,7 +2261,15 @@ export async function handleCodexSearch({
         error: last.error,
         grantDead: last.grantDead,
       }
-      ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        attemptResult,
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+        routing.failover,
+      )
       const searchCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
 
       if (!searchCls?.failoverable) {
@@ -2570,7 +2602,15 @@ export async function handleCodexImages({
         error: last.error,
         grantDead: last.grantDead,
       }
-      ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        attemptResult,
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+        routing.failover,
+      )
       const imageCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
 
       if (!imageCls?.failoverable) {

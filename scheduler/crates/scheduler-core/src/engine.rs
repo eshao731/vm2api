@@ -561,6 +561,7 @@ impl SchedulerEngine {
             &self.sink_seq,
             &self.delta_ring,
             &self.events,
+            self.config.load().raw.slot_cooldown_seconds,
             now,
         ) {
             return Err(ScheduleError::PoisonAbort { reason });
@@ -2044,6 +2045,7 @@ impl SchedulerEngine {
                     &self.sink_seq,
                     &self.delta_ring,
                     &self.events,
+                    self.config.load().raw.slot_cooldown_seconds,
                     now,
                 );
             }
